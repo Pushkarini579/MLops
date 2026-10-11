@@ -1,0 +1,318 @@
+"""SmartRetrain FastAPI Backend Application.
+
+Exposes REST API endpoints for:
+- Health checks
+- Model artifact status inspection
+- Development sample dataset inspection & validation
+- Custom CSV upload validation
+- Chronological baseline model training with runtime and RAM profiling
+"""
+
+import io
+import os
+from pathlib import Path
+from typing import Any, Optional
+from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from src.data_engine.validator import (
+    DataQualityError,
+    SchemaValidationError,
+    validate_dataset,
+)
+from src.model_engine.trainer import (
+    DEFAULT_DATE_COLUMN,
+    DEFAULT_FEATURE_COLUMNS,
+    DEFAULT_MODEL_PATH,
+    DEFAULT_TARGET_COLUMN,
+    DataSplitError,
+    ModelEngineError,
+    ModelTrainingError,
+    load_trained_model,
+    train_baseline_model,
+)
+
+SAMPLE_PATH = Path("data/raw/sample_freshretail_50k.csv")
+
+app = FastAPI(
+    title="SmartRetrain API",
+    version="1.0.0",
+    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 1 MVP)",
+)
+
+ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+# Enable CORS for local frontend development (Vite React development origins)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_configured_model_path() -> Path:
+    """Resolve model artifact path, allowing test isolation override."""
+    return Path(os.environ.get("SMARTRETRAIN_MODEL_PATH", DEFAULT_MODEL_PATH))
+
+
+class TrainRequest(BaseModel):
+    source: str = Field(default="sample", description="Dataset source: 'sample' or 'upload'")
+
+
+@app.get("/api/health")
+def get_health() -> dict[str, str]:
+    """Health check endpoint confirming API service readiness."""
+    return {
+        "status": "healthy",
+        "service": "SmartRetrain API",
+        "version": "1.0.0",
+    }
+
+
+@app.get("/api/model/status")
+def get_model_status() -> dict[str, Any]:
+    """Inspect the persistent model artifact on disk without loading automatically on page load."""
+    model_path = get_configured_model_path()
+    if not model_path.is_file():
+        return {
+            "exists": False,
+            "model_path": str(model_path),
+            "status": "not_trained",
+            "message": "No baseline model artifact saved yet.",
+            "file_size_kb": None,
+            "architecture": None,
+        }
+
+    try:
+        model = load_trained_model(model_path)
+        size_kb = round(model_path.stat().st_size / 1024, 2)
+        return {
+            "exists": True,
+            "model_path": str(model_path),
+            "status": "active",
+            "message": "Baseline Champion Model is persisted and operational.",
+            "file_size_kb": size_kb,
+            "architecture": type(model).__name__,
+        }
+    except Exception as e:
+        return {
+            "exists": True,
+            "model_path": str(model_path),
+            "status": "corrupted",
+            "message": f"Artifact exists but could not be loaded: {e}",
+            "file_size_kb": round(model_path.stat().st_size / 1024, 2),
+            "architecture": None,
+        }
+
+
+@app.get("/api/dataset/sample/summary")
+def get_sample_dataset_summary() -> dict[str, Any]:
+    """Load and inspect the committed FreshRetailNet-50K development sample."""
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
+        )
+
+    try:
+        df = pd.read_csv(SAMPLE_PATH)
+        validate_dataset(df)
+
+        class_balance = {str(k): int(v) for k, v in df[DEFAULT_TARGET_COLUMN].value_counts().items()}
+        date_series = df[DEFAULT_DATE_COLUMN].dropna()
+
+        # Compute null counts dictionary
+        null_counts = {col: int(df[col].isna().sum()) for col in df.columns}
+
+        return {
+            "source": "Development Sample (FreshRetailNet-50K)",
+            "file_path": str(SAMPLE_PATH),
+            "row_count": len(df),
+            "column_count": len(df.columns),
+            "columns": list(df.columns),
+            "features": DEFAULT_FEATURE_COLUMNS,
+            "target_column": DEFAULT_TARGET_COLUMN,
+            "date_column": DEFAULT_DATE_COLUMN,
+            "date_min": str(date_series.min()),
+            "date_max": str(date_series.max()),
+            "unique_dates": int(date_series.nunique()),
+            "class_balance": class_balance,
+            "null_counts": null_counts,
+            "validation_status": "valid",
+            "validation_message": "Dataset satisfies FreshRetailNet contract (0 nulls, binary target, valid domain ranges).",
+            "preview": df.head(5).to_dict(orient="records"),
+        }
+    except (SchemaValidationError, DataQualityError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Development sample failed validation: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error reading sample dataset: {e}",
+        )
+
+
+@app.post("/api/dataset/validate")
+async def validate_uploaded_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Validate an uploaded custom CSV against the FreshRetailNet data contract."""
+    if not file.filename.endswith(".csv"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only CSV files are supported (.csv extension required).",
+        )
+
+    try:
+        content = await file.read()
+        df = pd.read_csv(io.BytesIO(content))
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to parse uploaded CSV: {e}",
+        )
+
+    try:
+        validate_dataset(df)
+        class_balance = (
+            {str(k): int(v) for k, v in df[DEFAULT_TARGET_COLUMN].value_counts().items()}
+            if DEFAULT_TARGET_COLUMN in df.columns else {}
+        )
+        date_series = df[DEFAULT_DATE_COLUMN].dropna() if DEFAULT_DATE_COLUMN in df.columns else None
+
+        return {
+            "valid": True,
+            "filename": file.filename,
+            "message": "Dataset successfully validated according to contract (0 nulls, binary target, valid domain ranges).",
+            "row_count": len(df),
+            "column_count": len(df.columns),
+            "columns": list(df.columns),
+            "date_min": str(date_series.min()) if date_series is not None and not date_series.empty else None,
+            "date_max": str(date_series.max()) if date_series is not None and not date_series.empty else None,
+            "unique_dates": int(date_series.nunique()) if date_series is not None else 0,
+            "class_balance": class_balance,
+            "null_counts": {col: int(df[col].isna().sum()) for col in df.columns},
+            "preview": df.head(5).to_dict(orient="records"),
+        }
+    except (SchemaValidationError, DataQualityError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+
+@app.post("/api/model/train")
+def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
+    """Train the baseline Random Forest model using the development sample dataset."""
+    if request.source != "sample":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="To train on custom datasets, use the /api/model/train-upload endpoint.",
+        )
+
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Development sample not found at {SAMPLE_PATH}.",
+        )
+
+    try:
+        df = pd.read_csv(SAMPLE_PATH)
+        model_output_path = get_configured_model_path()
+        result = train_baseline_model(
+            df=df,
+            model_output_path=model_output_path,
+            val_ratio=0.33,
+            random_state=42,
+            n_estimators=100,
+            n_jobs=-1,
+            validate_input=True,
+        )
+        return {
+            "success": True,
+            "message": f"Champion Model v1 trained and saved to {result.model_path}",
+            "result": result.to_dict(),
+        }
+    except (SchemaValidationError, DataQualityError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Data contract validation failed: {e}",
+        )
+    except DataSplitError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Chronological splitting failed: {e}",
+        )
+    except ModelTrainingError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Model training failed: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected error during training: {e}",
+        )
+
+
+@app.post("/api/model/train-upload")
+async def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Train the baseline model using an uploaded CSV file."""
+    if not file.filename.endswith(".csv"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only CSV files are supported.",
+        )
+
+    try:
+        content = await file.read()
+        df = pd.read_csv(io.BytesIO(content))
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to parse uploaded CSV: {e}",
+        )
+
+    try:
+        model_output_path = get_configured_model_path()
+        result = train_baseline_model(
+            df=df,
+            model_output_path=model_output_path,
+            val_ratio=0.33,
+            random_state=42,
+            n_estimators=100,
+            n_jobs=-1,
+            validate_input=True,
+        )
+        return {
+            "success": True,
+            "message": f"Champion Model v1 trained and saved to {result.model_path}",
+            "result": result.to_dict(),
+        }
+    except (SchemaValidationError, DataQualityError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Validation failed: {e}",
+        )
+    except DataSplitError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Splitting failed: {e}",
+        )
+    except ModelTrainingError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Training failed: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected training error: {e}",
+        )
