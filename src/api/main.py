@@ -38,6 +38,18 @@ from src.model_engine.evaluator import (
     ModelEvaluationError,
     score_batch,
 )
+from src.monitoring.drift_detector import (
+    BatchDriftReport,
+    FeatureDriftDetector,
+)
+from src.monitoring.performance import (
+    DEFAULT_BASELINE_F1,
+    PROVISIONAL_DECAY_THRESHOLD,
+    BatchPerformanceResult,
+    PerformanceEvaluationError,
+    PerformanceStatus,
+    evaluate_batch_performance,
+)
 from src.model_engine.trainer import (
     DEFAULT_DATE_COLUMN,
     DEFAULT_FEATURE_COLUMNS,
@@ -81,6 +93,34 @@ def get_configured_model_path() -> Path:
 # In-memory batch execution storage (batch_id -> BatchPredictionResult)
 # Preserves chronological batch inference states in memory without requiring a database in Iteration 2.
 PROCESSED_BATCHES: dict[int, BatchPredictionResult] = {}
+PROCESSED_DRIFT: dict[int, BatchDriftReport] = {}
+PROCESSED_PERFORMANCE: dict[int, BatchPerformanceResult] = {}
+
+# Cached fitted FeatureDriftDetector instance locked on chronological reference window
+_FITTED_DRIFT_DETECTOR: Optional[FeatureDriftDetector] = None
+
+
+def get_fitted_drift_detector() -> FeatureDriftDetector:
+    """Resolve or initialize the drift detector fitted on the reference baseline window."""
+    global _FITTED_DRIFT_DETECTOR
+    if _FITTED_DRIFT_DETECTOR is None:
+        if not SAMPLE_PATH.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
+            )
+        try:
+            df = pd.read_csv(SAMPLE_PATH)
+            ref_df, _ = generate_chronological_batches(df)
+            detector = FeatureDriftDetector(num_bins=10, epsilon=1e-4)
+            detector.fit(ref_df)
+            _FITTED_DRIFT_DETECTOR = detector
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to fit drift detector on reference baseline: {e}",
+            )
+    return _FITTED_DRIFT_DETECTOR
 
 
 class TrainRequest(BaseModel):
@@ -368,6 +408,7 @@ def get_batches_summary() -> dict[str, Any]:
             "end_date": str(ref_date_series.max()),
             "unique_dates": int(ref_date_series.nunique()),
             "stockout_incidence": round(ref_stockout_rate, 4) if ref_stockout_rate is not None else None,
+            "baseline_f1": DEFAULT_BASELINE_F1,
         }
 
         batch_list = []
@@ -386,6 +427,8 @@ def get_batches_summary() -> dict[str, Any]:
                 "unique_dates": b.metadata.unique_dates,
                 "status": "processed" if is_processed else "pending",
                 "result": PROCESSED_BATCHES[b_id].to_dict() if is_processed else None,
+                "drift": PROCESSED_DRIFT[b_id].to_dict() if is_processed and b_id in PROCESSED_DRIFT else None,
+                "performance": PROCESSED_PERFORMANCE[b_id].to_dict() if is_processed and b_id in PROCESSED_PERFORMANCE else None,
             }
             batch_list.append(b_dict)
 
@@ -445,12 +488,16 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
     # Idempotent response if already processed
     if batch_id in PROCESSED_BATCHES:
         cached_result = PROCESSED_BATCHES[batch_id]
+        cached_drift = PROCESSED_DRIFT.get(batch_id)
+        cached_perf = PROCESSED_PERFORMANCE.get(batch_id)
         return {
             "success": True,
             "already_processed": True,
             "batch_id": batch_id,
             "message": f"Batch {batch_id} has already been evaluated against Champion Model v1.",
             "result": cached_result.to_dict(),
+            "drift": cached_drift.to_dict() if cached_drift is not None else None,
+            "performance": cached_perf.to_dict() if cached_perf is not None else None,
         }
 
     # Load model (strictly read-only)
@@ -488,14 +535,6 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
     # Score fixed model on batch
     try:
         eval_result = score_batch(model, target_batch)
-        PROCESSED_BATCHES[batch_id] = eval_result
-        return {
-            "success": True,
-            "already_processed": False,
-            "batch_id": batch_id,
-            "message": f"Batch {batch_id} ({eval_result.start_date} to {eval_result.end_date}) successfully scored against Champion Model v1.",
-            "result": eval_result.to_dict(),
-        }
     except ModelEvaluationError as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -507,11 +546,52 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
             detail=f"Unexpected error during batch inference: {e}",
         )
 
+    # Evaluate feature data drift on batch
+    try:
+        drift_detector = get_fitted_drift_detector()
+        drift_report = drift_detector.evaluate_batch(target_batch.df, batch_id=batch_id)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Drift evaluation failed on Batch {batch_id}: {e}",
+        )
+
+    # Evaluate supervised model performance on batch
+    try:
+        y_pred = model.predict(target_batch.X)
+        perf_result = evaluate_batch_performance(
+            y_true=getattr(target_batch, "y", None),
+            y_pred=y_pred,
+            baseline_f1=DEFAULT_BASELINE_F1,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Performance evaluation failed on Batch {batch_id}: {e}",
+        )
+
+    # Atomic state commit: record evaluation, drift, and performance states only after all three succeed
+    PROCESSED_BATCHES[batch_id] = eval_result
+    PROCESSED_DRIFT[batch_id] = drift_report
+    PROCESSED_PERFORMANCE[batch_id] = perf_result
+
+    return {
+        "success": True,
+        "already_processed": False,
+        "batch_id": batch_id,
+        "message": f"Batch {batch_id} ({eval_result.start_date} to {eval_result.end_date}) successfully scored against Champion Model v1.",
+        "result": eval_result.to_dict(),
+        "drift": drift_report.to_dict(),
+        "performance": perf_result.to_dict(),
+    }
+
 
 @app.post("/api/batches/reset")
 def reset_batch_simulation() -> dict[str, Any]:
     """Reset the in-memory batch simulation stream state."""
     PROCESSED_BATCHES.clear()
+    PROCESSED_DRIFT.clear()
+    PROCESSED_PERFORMANCE.clear()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",

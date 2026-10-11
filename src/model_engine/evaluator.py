@@ -44,11 +44,12 @@ class BatchPredictionResult:
     start_date: str
     end_date: str
     row_count: int
-    metrics: dict[str, float]
-    stockout_incidence: float
+    metrics: dict[str, Optional[float]]
+    stockout_incidence: Optional[float]
     predicted_stockout_rate: float
     profile: dict[str, Any]
     predictions_summary: dict[str, Any]
+    labels_available: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to clean, JSON-serializable dictionary."""
@@ -58,11 +59,11 @@ class BatchPredictionResult:
             "end_date": self.end_date,
             "row_count": self.row_count,
             "metrics": {
-                "f1": round(float(self.metrics["f1"]), 4),
-                "precision": round(float(self.metrics["precision"]), 4),
-                "recall": round(float(self.metrics["recall"]), 4),
+                "f1": round(float(self.metrics["f1"]), 4) if self.metrics.get("f1") is not None else None,
+                "precision": round(float(self.metrics["precision"]), 4) if self.metrics.get("precision") is not None else None,
+                "recall": round(float(self.metrics["recall"]), 4) if self.metrics.get("recall") is not None else None,
             },
-            "stockout_incidence": round(float(self.stockout_incidence), 4),
+            "stockout_incidence": round(float(self.stockout_incidence), 4) if self.stockout_incidence is not None else None,
             "predicted_stockout_rate": round(float(self.predicted_stockout_rate), 4),
             "profile": {
                 "duration_seconds": round(float(self.profile["duration_seconds"]), 4),
@@ -70,6 +71,7 @@ class BatchPredictionResult:
                 "additional_ram_mb": round(float(self.profile.get("additional_ram_mb", 0.0)), 2),
             },
             "predictions_summary": self.predictions_summary,
+            "labels_available": self.labels_available,
         }
 
 
@@ -94,8 +96,8 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
             f"Provided model of type {type(model).__name__} does not implement 'predict'."
         )
 
-    if not hasattr(batch, "X") or not hasattr(batch, "y") or not hasattr(batch, "metadata"):
-        raise ModelEvaluationError(f"Expected BatchSlice with X, y, and metadata; got {type(batch).__name__}.")
+    if not hasattr(batch, "X") or not hasattr(batch, "metadata"):
+        raise ModelEvaluationError(f"Expected BatchSlice with X and metadata; got {type(batch).__name__}.")
 
     if batch.X.empty:
         raise ModelEvaluationError(f"Batch {batch.metadata.batch_id} feature matrix X is empty.")
@@ -121,22 +123,41 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
     except Exception as e:
         raise ModelEvaluationError(f"Inference execution failed on batch {batch.metadata.batch_id}: {e}") from e
 
-    # Calculate supervised evaluation metrics for positive class 1
-    y_true = np.asarray(batch.y)
-    f1 = float(f1_score(y_true, y_pred, pos_label=1, zero_division=0.0))
-    precision = float(precision_score(y_true, y_pred, pos_label=1, zero_division=0.0))
-    recall = float(recall_score(y_true, y_pred, pos_label=1, zero_division=0.0))
+    # Check if ground-truth labels are available
+    has_labels = hasattr(batch, "y") and batch.y is not None
+    if has_labels:
+        try:
+            y_ser = pd.Series(batch.y)
+            if len(y_ser) == 0 or y_ser.dropna().empty:
+                has_labels = False
+        except Exception:
+            has_labels = False
 
-    # Calculate stockout incidence & predicted rate
-    stockout_incidence = float((y_true == 1).mean()) if len(y_true) > 0 else 0.0
+    if has_labels:
+        # Calculate supervised evaluation metrics for positive class 1
+        y_true = np.asarray(batch.y)
+        f1 = float(f1_score(y_true, y_pred, pos_label=1, zero_division=0.0))
+        precision = float(precision_score(y_true, y_pred, pos_label=1, zero_division=0.0))
+        recall = float(recall_score(y_true, y_pred, pos_label=1, zero_division=0.0))
+        stockout_incidence = float((y_true == 1).mean()) if len(y_true) > 0 else 0.0
+        true_stockout_count = int((y_true == 1).sum())
+        true_instock_count = int((y_true == 0).sum())
+        metrics_dict: dict[str, Optional[float]] = {"f1": f1, "precision": precision, "recall": recall}
+    else:
+        metrics_dict = {"f1": None, "precision": None, "recall": None}
+        stockout_incidence = None
+        true_stockout_count = None
+        true_instock_count = None
+
+    # Calculate predicted rate
     predicted_stockout_rate = float((y_pred == 1).mean()) if len(y_pred) > 0 else 0.0
 
     # Predictions summary without retaining full prediction arrays
     predictions_summary: dict[str, Any] = {
         "predicted_stockout_count": int((y_pred == 1).sum()),
         "predicted_instock_count": int((y_pred == 0).sum()),
-        "true_stockout_count": int((y_true == 1).sum()),
-        "true_instock_count": int((y_true == 0).sum()),
+        "true_stockout_count": true_stockout_count,
+        "true_instock_count": true_instock_count,
         "mean_positive_probability": (
             round(float(pos_proba.mean()), 4) if pos_proba is not None else None
         ),
@@ -147,7 +168,7 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
         start_date=batch.metadata.start_date,
         end_date=batch.metadata.end_date,
         row_count=batch.metadata.row_count,
-        metrics={"f1": f1, "precision": precision, "recall": recall},
+        metrics=metrics_dict,
         stockout_incidence=stockout_incidence,
         predicted_stockout_rate=predicted_stockout_rate,
         profile={
@@ -156,6 +177,7 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
             "additional_ram_mb": prof_res.additional_ram_mb,
         },
         predictions_summary=predictions_summary,
+        labels_available=has_labels,
     )
 
 

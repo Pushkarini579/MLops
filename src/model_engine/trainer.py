@@ -21,26 +21,14 @@ from sklearn.metrics import f1_score, precision_score, recall_score
 
 from src.cost_engine.profiler import ProfileResult, profile_execution
 from src.data_engine.validator import (
+    DEFAULT_DATE_COLUMN,
+    DEFAULT_FEATURE_COLUMNS,
+    DEFAULT_TARGET_COLUMN,
     DataQualityError,
     SchemaValidationError,
     validate_dataset,
 )
 
-DEFAULT_FEATURE_COLUMNS: list[str] = [
-    "store_id",
-    "product_id",
-    "city_id",
-    "management_group_id",
-    "first_category_id",
-    "second_category_id",
-    "third_category_id",
-    "discount",
-    "holiday_flag",
-    "activity_flag",
-]
-
-DEFAULT_TARGET_COLUMN: str = "is_stockout"
-DEFAULT_DATE_COLUMN: str = "dt"
 DEFAULT_MODEL_PATH: str = "models_store/model_v1.joblib"
 
 

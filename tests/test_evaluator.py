@@ -133,3 +133,46 @@ def test_score_batch_invalid_inputs_raise():
 
     with pytest.raises(ModelEvaluationError, match="feature matrix X is empty"):
         score_batch(MagicMock(predict=lambda x: [0]), batch)
+
+
+def test_score_batch_unlabeled_batch_slice():
+    """Verify that score_batch gracefully handles unlabelled batches (y is None or all-null)."""
+    rf = RandomForestClassifier(n_estimators=5, random_state=42)
+    X = pd.DataFrame({"f1": [1.0, 2.0, 3.0, 4.0]})
+    y_train = pd.Series([0, 1, 0, 1])
+    rf.fit(X, y_train)
+
+    # 1. y is explicitly None
+    unlabeled_batch = BatchSlice(
+        metadata=BatchMetadata(1, "2024-05-27", "2024-06-10", 4, 15),
+        df=pd.DataFrame(),
+        X=X,
+        y=None,
+    )
+    result = score_batch(rf, unlabeled_batch)
+
+    assert result.labels_available is False
+    assert result.metrics["f1"] is None
+    assert result.metrics["precision"] is None
+    assert result.metrics["recall"] is None
+    assert result.stockout_incidence is None
+    assert result.predictions_summary["predicted_stockout_count"] + result.predictions_summary["predicted_instock_count"] == 4
+    assert result.profile["duration_seconds"] > 0
+
+    # 2. y is all-null Series
+    null_y_batch = BatchSlice(
+        metadata=BatchMetadata(2, "2024-06-11", "2024-06-25", 4, 15),
+        df=pd.DataFrame(),
+        X=X,
+        y=pd.Series([np.nan, np.nan, np.nan, np.nan]),
+    )
+    result_null = score_batch(rf, null_y_batch)
+    assert result_null.labels_available is False
+    assert result_null.metrics["f1"] is None
+    assert result_null.stockout_incidence is None
+
+    # 3. Serialization to_dict() contract
+    d = result.to_dict()
+    assert d["labels_available"] is False
+    assert d["metrics"]["f1"] is None
+    assert d["stockout_incidence"] is None

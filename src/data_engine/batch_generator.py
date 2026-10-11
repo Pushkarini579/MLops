@@ -21,7 +21,7 @@ from src.data_engine.temporal import (
     check_temporal_leakage,
     verify_chronological_order,
 )
-from src.model_engine.trainer import (
+from src.data_engine.validator import (
     DEFAULT_DATE_COLUMN,
     DEFAULT_FEATURE_COLUMNS,
     DEFAULT_TARGET_COLUMN,

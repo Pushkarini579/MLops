@@ -10,6 +10,7 @@ Verifies:
 """
 
 import io
+import json
 import os
 from pathlib import Path
 import joblib
@@ -287,12 +288,27 @@ def test_api_predict_batch_sequential_and_idempotent(isolate_model_path: Path):
     assert r1["profile"]["duration_seconds"] > 0
     assert r1["profile"]["peak_ram_mb"] > 0
 
+    # Drift report verification on Batch 1
+    assert "drift" in data1
+    d1 = data1["drift"]
+    assert d1["batch_id"] == 1
+    assert d1["overall_status"] == "stable"
+    assert d1["is_drift_detected"] is False
+    assert d1["monitored_feature_count"] == 3
+    assert d1["excluded_feature_count"] == 7
+    assert d1["max_monitored_feature_psi"] == pytest.approx(0.0207, abs=1e-3)
+    assert d1["feature_results"]["discount"]["status"] == "stable"
+    assert d1["feature_results"]["discount"]["psi"] == pytest.approx(0.0207, abs=1e-3)
+
     # Step 2: Idempotent duplicate call on Batch 1
     res1_dup = client.post("/api/batches/1/predict")
     assert res1_dup.status_code == 200
     data1_dup = res1_dup.json()
     assert data1_dup["already_processed"] is True
     assert "already been evaluated" in data1_dup["message"]
+    assert data1_dup["result"] == data1["result"]
+    assert data1_dup["drift"] == data1["drift"]
+    assert data1_dup["performance"] == data1["performance"]
 
     # Step 3: Predict Batch 2
     res2 = client.post("/api/batches/2/predict")
@@ -304,7 +320,25 @@ def test_api_predict_batch_sequential_and_idempotent(isolate_model_path: Path):
     r2 = data2["result"]
     assert r2["row_count"] == 8_325
 
-    # Step 4: Verify summary reflects both processed batches
+    # Drift report verification on Batch 2
+    assert "drift" in data2
+    d2 = data2["drift"]
+    assert d2["batch_id"] == 2
+    assert d2["overall_status"] == "stable"
+    assert d2["is_drift_detected"] is False
+    assert d2["max_monitored_feature_psi"] == pytest.approx(0.0570, abs=1e-3)
+    assert d2["feature_results"]["discount"]["status"] == "stable"
+    assert d2["feature_results"]["discount"]["psi"] == pytest.approx(0.0570, abs=1e-3)
+
+    # Supervised performance verification on Batch 2
+    assert "performance" in data2
+    p2 = data2["performance"]
+    assert p2["labels_available"] is True
+    assert p2["f1"] is not None
+    assert p2["delta_f1"] is not None
+    assert p2["baseline_f1"] == 0.6921
+
+    # Step 4: Verify summary reflects both processed batches, drift reports, and performance results
     summary_res = client.get("/api/batches/summary")
     assert summary_res.status_code == 200
     sum_data = summary_res.json()
@@ -312,6 +346,10 @@ def test_api_predict_batch_sequential_and_idempotent(isolate_model_path: Path):
     assert sum_data["next_batch_id"] is None
     assert sum_data["batches"][0]["status"] == "processed"
     assert sum_data["batches"][1]["status"] == "processed"
+    assert sum_data["batches"][0]["drift"] == d1
+    assert sum_data["batches"][1]["drift"] == d2
+    assert sum_data["batches"][0]["performance"] == data1["performance"]
+    assert sum_data["batches"][1]["performance"] == data2["performance"]
 
 
 def test_api_reset_batches():
@@ -320,3 +358,471 @@ def test_api_reset_batches():
     summary = client.get("/api/batches/summary").json()
     assert summary["processed_count"] == 0
     assert summary["next_batch_id"] == 1
+    assert summary["batches"][0]["drift"] is None
+    assert summary["batches"][1]["drift"] is None
+    assert summary["batches"][0]["performance"] is None
+    assert summary["batches"][1]["performance"] is None
+
+
+def test_api_batches_summary_drift_and_performance_null_when_pending():
+    """Verify GET /api/batches/summary reports drift: null and performance: null for pending batches."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    client.post("/api/batches/reset")
+    response = client.get("/api/batches/summary")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["reference_window"]["baseline_f1"] == 0.6921
+    for b in data["batches"]:
+        assert b["status"] == "pending"
+        assert b["result"] is None
+        assert b["drift"] is None
+        assert b["performance"] is None
+
+
+def test_api_predict_batch_drift_json_strict_compliance(isolate_model_path: Path):
+    """Verify strict JSON compliance: infinite bin boundaries represented as null, not non-standard Infinity."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    response = client.post("/api/batches/1/predict")
+    assert response.status_code == 200
+
+    # 1. Raw response text must not contain non-standard JSON Infinity tokens
+    raw_text = response.text
+    assert "Infinity" not in raw_text
+    assert "-Infinity" not in raw_text
+    assert "NaN" not in raw_text
+
+    # 2. Strict standard JSON parser must parse without constants
+    strict_parsed = json.loads(raw_text)
+    drift = strict_parsed["drift"]
+
+    # 3. Bin edges for continuous discount feature: outer bounds are null, inner thresholds are finite floats
+    discount_res = drift["feature_results"]["discount"]
+    edges = discount_res["bin_edges"]
+    assert isinstance(edges, list)
+    assert edges[0] is None, "Lower infinite boundary must be null in JSON"
+    assert edges[-1] is None, "Upper infinite boundary must be null in JSON"
+    for interior_edge in edges[1:-1]:
+        assert isinstance(interior_edge, (int, float))
+        assert interior_edge > 0
+
+    # 4. Excluded integer identifier features must have null psi and excluded status
+    for col in ["store_id", "product_id", "city_id"]:
+        feat = drift["feature_results"][col]
+        assert feat["psi"] is None
+        assert feat["status"] == "excluded"
+        assert feat["is_monitored"] is False
+        assert feat["bin_edges"] is None
+
+
+def test_api_reset_clears_drift_state(isolate_model_path: Path):
+    """Verify POST /api/batches/reset clears prediction, drift, and performance cached states."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Predict Batch 1
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    assert res1.json()["drift"] is not None
+    assert res1.json()["performance"] is not None
+
+    # Summary confirms Batch 1 has drift report and performance results
+    s1 = client.get("/api/batches/summary").json()
+    assert s1["batches"][0]["drift"] is not None
+    assert s1["batches"][0]["performance"] is not None
+
+    # Reset
+    res_reset = client.post("/api/batches/reset")
+    assert res_reset.status_code == 200
+
+    # Summary confirms Batch 1 drift and performance are cleared to null
+    s2 = client.get("/api/batches/summary").json()
+    assert s2["processed_count"] == 0
+    assert s2["batches"][0]["drift"] is None
+    assert s2["batches"][0]["performance"] is None
+    assert s2["batches"][0]["result"] is None
+    assert s2["batches"][0]["status"] == "pending"
+
+
+def test_api_uninformative_and_error_drift_json_serialization():
+    """Verify uninformative features and error reports serialize cleanly to strict JSON."""
+    from src.monitoring.drift_detector import (
+        BatchDriftReport,
+        DriftStatus,
+        FeatureDriftResult,
+        FeatureType,
+    )
+
+    uninformative_feat = FeatureDriftResult(
+        feature_name="constant_feat",
+        feature_type=FeatureType.CONTINUOUS,
+        psi=None,
+        status=DriftStatus.UNINFORMATIVE,
+        message="Feature is constant across reference data.",
+        is_monitored=False,
+    )
+    error_feat = FeatureDriftResult(
+        feature_name="corrupted_feat",
+        feature_type=FeatureType.CONTINUOUS,
+        psi=None,
+        status=DriftStatus.ERROR,
+        message="Evaluation error: unexpected format.",
+        is_monitored=False,
+    )
+
+    report = BatchDriftReport(
+        batch_id=1,
+        max_monitored_feature_psi=None,
+        overall_status=DriftStatus.ERROR,
+        monitored_feature_count=0,
+        excluded_feature_count=0,
+        uninformative_feature_count=1,
+        error_feature_count=1,
+        feature_results={
+            "constant_feat": uninformative_feat,
+            "corrupted_feat": error_feat,
+        },
+        stable_threshold=0.10,
+        drift_threshold=0.25,
+        is_drift_detected=False,
+        evaluation_notes="Test report with uninformative and error features.",
+    )
+
+    report_dict = report.to_dict()
+
+    # Strict JSON serialization without non-compliant NaN or Infinity
+    json_str = json.dumps(report_dict, allow_nan=False)
+    assert "NaN" not in json_str
+    assert "Infinity" not in json_str
+
+    parsed = json.loads(json_str)
+    assert parsed["max_monitored_feature_psi"] is None
+    assert parsed["overall_status"] == "error"
+    assert parsed["uninformative_feature_count"] == 1
+    assert parsed["error_feature_count"] == 1
+    assert parsed["feature_results"]["constant_feat"]["psi"] is None
+    assert parsed["feature_results"]["constant_feat"]["status"] == "uninformative"
+    assert parsed["feature_results"]["corrupted_feat"]["psi"] is None
+    assert parsed["feature_results"]["corrupted_feat"]["status"] == "error"
+
+
+def test_api_predict_batch_atomic_cache_on_drift_failure(
+    isolate_model_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify atomic cache update: if drift evaluation fails after prediction,
+
+    neither cache is populated, and retrying after fix succeeds with both results.
+    """
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    from src.api.main import PROCESSED_BATCHES, PROCESSED_DRIFT, PROCESSED_PERFORMANCE
+    from src.monitoring.drift_detector import FeatureDriftDetector
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Step 1: Simulate drift evaluation failure after model prediction scoring succeeds
+    def mock_failing_evaluate_batch(self, df, batch_id=None):
+        raise RuntimeError("Simulated transient drift computation error")
+
+    monkeypatch.setattr(
+        FeatureDriftDetector,
+        "evaluate_batch",
+        mock_failing_evaluate_batch,
+    )
+
+    # First request: prediction scoring succeeds, but drift evaluation raises exception
+    res_fail = client.post("/api/batches/1/predict")
+    assert res_fail.status_code == 500
+    assert "Drift evaluation failed on Batch 1" in res_fail.json()["detail"]
+    assert "Simulated transient drift computation error" in res_fail.json()["detail"]
+
+    # Step 2: Verify neither cache contains a partially committed result for Batch 1
+    assert 1 not in PROCESSED_BATCHES
+    assert 1 not in PROCESSED_DRIFT
+    assert 1 not in PROCESSED_PERFORMANCE
+
+    # Verify summary endpoint shows batch is still pending with no leaked result or drift
+    sum_pending = client.get("/api/batches/summary").json()
+    assert sum_pending["processed_count"] == 0
+    assert sum_pending["next_batch_id"] == 1
+    b1_pending = sum_pending["batches"][0]
+    assert b1_pending["status"] == "pending"
+    assert b1_pending["result"] is None
+    assert b1_pending["drift"] is None
+    assert b1_pending["performance"] is None
+
+    # Step 3: Verify chronological order contract remains enforced (Batch 2 cannot run)
+    res_b2_premature = client.post("/api/batches/2/predict")
+    assert res_b2_premature.status_code == 400
+    assert "Chronological order violation" in res_b2_premature.json()["detail"]
+
+    # Step 4: Restore normal drift evaluation behavior
+    monkeypatch.undo()
+
+    # Step 5: Retry the same batch (Batch 1) — should now succeed fully
+    res_retry = client.post("/api/batches/1/predict")
+    assert res_retry.status_code == 200
+    data_retry = res_retry.json()
+    assert data_retry["success"] is True
+    assert data_retry["already_processed"] is False
+    assert data_retry["batch_id"] == 1
+
+    # Verify response contains valid prediction result, drift report, and performance
+    r_retry = data_retry["result"]
+    assert r_retry["row_count"] == 8_325
+    assert "f1" in r_retry["metrics"]
+
+    d_retry = data_retry["drift"]
+    assert d_retry is not None
+    assert d_retry["batch_id"] == 1
+    assert d_retry["overall_status"] == "stable"
+    assert d_retry["is_drift_detected"] is False
+
+    p_retry = data_retry["performance"]
+    assert p_retry is not None
+    assert p_retry["labels_available"] is True
+    assert p_retry["baseline_f1"] == 0.6921
+
+    # All three in-memory caches now reflect Batch 1
+    assert 1 in PROCESSED_BATCHES
+    assert 1 in PROCESSED_DRIFT
+    assert 1 in PROCESSED_PERFORMANCE
+
+    # Step 6: Subsequent duplicate request returns cached prediction, drift, and performance consistently
+    res_dup = client.post("/api/batches/1/predict")
+    assert res_dup.status_code == 200
+    data_dup = res_dup.json()
+    assert data_dup["success"] is True
+    assert data_dup["already_processed"] is True
+    assert data_dup["result"] == data_retry["result"]
+    assert data_dup["drift"] == data_retry["drift"]
+    assert data_dup["performance"] == data_retry["performance"]
+
+    # Step 7: Chronological sequence can now advance to Batch 2
+    res_b2 = client.post("/api/batches/2/predict")
+    assert res_b2.status_code == 200
+    data_b2 = res_b2.json()
+    assert data_b2["batch_id"] == 2
+    assert data_b2["result"] is not None
+    assert data_b2["drift"] is not None
+    assert data_b2["performance"] is not None
+
+    # Step 8: Reset contract clears all three caches back to clean state
+    res_reset = client.post("/api/batches/reset")
+    assert res_reset.status_code == 200
+    sum_reset = client.get("/api/batches/summary").json()
+    assert sum_reset["processed_count"] == 0
+    assert sum_reset["next_batch_id"] == 1
+    assert sum_reset["batches"][0]["status"] == "pending"
+    assert sum_reset["batches"][0]["result"] is None
+    assert sum_reset["batches"][0]["drift"] is None
+    assert sum_reset["batches"][0]["performance"] is None
+
+
+def test_api_predict_batch_ks_and_performance_telemetry(isolate_model_path: Path):
+    """Verify POST /api/batches/{id}/predict exposes KS statistics and supervised performance."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res = client.post("/api/batches/1/predict")
+    assert res.status_code == 200
+    data = res.json()
+
+    # 1. Feature Drift & KS Telemetry
+    drift = data["drift"]
+    assert "feature_results" in drift
+    discount_res = drift["feature_results"]["discount"]
+    assert discount_res["feature_type"] == "continuous"
+    assert discount_res["psi"] is not None
+    assert discount_res["ks_statistic"] is not None
+    assert discount_res["ks_p_value"] is not None
+    assert 0.0 <= discount_res["ks_statistic"] <= 1.0
+    assert 0.0 <= discount_res["ks_p_value"] <= 1.0
+
+    # Binary flags must have null KS fields
+    for bin_feat in ["activity_flag", "holiday_flag"]:
+        res_bin = drift["feature_results"][bin_feat]
+        assert res_bin["feature_type"] == "binary"
+        assert res_bin["psi"] is not None
+        assert res_bin["ks_statistic"] is None
+        assert res_bin["ks_p_value"] is None
+
+    # Excluded integer identifiers must have null KS fields and null psi
+    for excl_feat in ["store_id", "product_id", "city_id"]:
+        res_excl = drift["feature_results"][excl_feat]
+        assert res_excl["psi"] is None
+        assert res_excl["ks_statistic"] is None
+        assert res_excl["ks_p_value"] is None
+        assert res_excl["status"] == "excluded"
+
+    # 2. Supervised Performance Telemetry
+    perf = data["performance"]
+    assert perf["labels_available"] is True
+    assert perf["f1"] is not None
+    assert perf["precision"] is not None
+    assert perf["recall"] is not None
+    assert perf["stockout_incidence"] is not None
+    assert perf["baseline_f1"] == 0.6921
+    assert perf["delta_f1"] is not None
+    # Verify delta_f1 sign convention: delta_f1 = baseline_f1 - f1
+    assert perf["delta_f1"] == pytest.approx(round(0.6921 - perf["f1"], 4), abs=1e-4)
+    assert perf["performance_status"] in ["healthy", "moderate_decay", "severe_decay", "degraded"]
+
+
+def test_api_predict_batch_atomic_cache_on_performance_failure(
+    isolate_model_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify atomic cache update: if performance evaluation fails,
+
+    neither prediction, drift, nor performance caches are populated, and summary remains pending.
+    """
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    import src.api.main as api_main
+    from src.api.main import PROCESSED_BATCHES, PROCESSED_DRIFT, PROCESSED_PERFORMANCE
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Step 1: Simulate performance evaluation failure
+    def mock_failing_evaluate_performance(**kwargs):
+        raise RuntimeError("Simulated transient performance evaluation error")
+
+    monkeypatch.setattr(
+        api_main,
+        "evaluate_batch_performance",
+        mock_failing_evaluate_performance,
+    )
+
+    # First request: prediction and drift succeed, but performance evaluation raises exception
+    res_fail = client.post("/api/batches/1/predict")
+    assert res_fail.status_code == 500
+    assert "Performance evaluation failed on Batch 1" in res_fail.json()["detail"]
+
+    # Step 2: Verify none of the three caches contain a partially committed result for Batch 1
+    assert 1 not in PROCESSED_BATCHES
+    assert 1 not in PROCESSED_DRIFT
+    assert 1 not in PROCESSED_PERFORMANCE
+
+    # Summary shows batch 1 is still pending
+    sum_pending = client.get("/api/batches/summary").json()
+    assert sum_pending["processed_count"] == 0
+    assert sum_pending["batches"][0]["status"] == "pending"
+    assert sum_pending["batches"][0]["result"] is None
+    assert sum_pending["batches"][0]["drift"] is None
+    assert sum_pending["batches"][0]["performance"] is None
+
+    # Step 3: Restore normal performance evaluation behavior
+    monkeypatch.undo()
+
+    # Step 4: Retry the same batch (Batch 1) — should now succeed fully
+    res_retry = client.post("/api/batches/1/predict")
+    assert res_retry.status_code == 200
+    assert 1 in PROCESSED_BATCHES
+    assert 1 in PROCESSED_DRIFT
+    assert 1 in PROCESSED_PERFORMANCE
+
+
+def test_api_predict_batch_unlabeled_slice_handling(
+    isolate_model_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify that batches with missing or unavailable ground-truth labels score safely without error."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    import src.api.main as api_main
+    from src.data_engine.batch_generator import generate_chronological_batches, BatchSlice
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Mock batch generator to return an unlabeled BatchSlice for Batch 1
+    original_gen = generate_chronological_batches
+
+    def mock_gen_unlabeled(df, **kwargs):
+        ref_df, batches = original_gen(df, **kwargs)
+        unlabeled_b1 = BatchSlice(
+            metadata=batches[0].metadata,
+            df=batches[0].df,
+            X=batches[0].X,
+            y=None,  # No labels available
+        )
+        return ref_df, [unlabeled_b1, batches[1]]
+
+    monkeypatch.setattr(
+        api_main,
+        "generate_chronological_batches",
+        mock_gen_unlabeled,
+    )
+
+    res = client.post("/api/batches/1/predict")
+    assert res.status_code == 200
+    data = res.json()
+
+    # 1. Prediction result handles missing labels safely
+    result = data["result"]
+    assert result["labels_available"] is False
+    assert result["metrics"]["f1"] is None
+    assert result["metrics"]["precision"] is None
+    assert result["metrics"]["recall"] is None
+    assert result["stockout_incidence"] is None
+    assert result["predictions_summary"]["predicted_stockout_count"] > 0
+
+    # 2. Performance engine reports unlabeled status without fabricating metrics
+    perf = data["performance"]
+    assert perf["labels_available"] is False
+    assert perf["f1"] is None
+    assert perf["precision"] is None
+    assert perf["recall"] is None
+    assert perf["stockout_incidence"] is None
+    assert perf["delta_f1"] is None
+    assert perf["performance_status"] == "unlabeled"
+
+    # 3. Drift detector still functions normally
+    drift = data["drift"]
+    assert drift["overall_status"] == "stable"
+    assert drift["feature_results"]["discount"]["ks_statistic"] is not None
+
+
+def test_api_strict_json_compliance_for_performance_and_ks(isolate_model_path: Path):
+    """Verify strict JSON serialization: all performance and KS fields serialize cleanly without NaN or Infinity."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    response = client.post("/api/batches/1/predict")
+    assert response.status_code == 200
+
+    raw_text = response.text
+    assert "NaN" not in raw_text
+    assert "Infinity" not in raw_text
+    assert "-Infinity" not in raw_text
+
+    parsed = json.loads(raw_text)
+    perf = parsed["performance"]
+    assert isinstance(perf, dict)
+    assert perf["labels_available"] is True
+    assert isinstance(perf["delta_f1"], (int, float))
+
+    summary_resp = client.get("/api/batches/summary")
+    assert summary_resp.status_code == 200
+    sum_text = summary_resp.text
+    assert "NaN" not in sum_text
+    assert "Infinity" not in sum_text

@@ -14,6 +14,9 @@ from src.data_engine.temporal import (
     verify_chronological_order,
 )
 from src.data_engine.validator import (
+    DEFAULT_DATE_COLUMN,
+    DEFAULT_FEATURE_COLUMNS,
+    DEFAULT_TARGET_COLUMN,
     DataQualityError,
     SchemaValidationError,
     validate_dataset,
@@ -23,6 +26,9 @@ __all__ = [
     "BatchGenerationError",
     "BatchMetadata",
     "BatchSlice",
+    "DEFAULT_DATE_COLUMN",
+    "DEFAULT_FEATURE_COLUMNS",
+    "DEFAULT_TARGET_COLUMN",
     "DataQualityError",
     "SchemaValidationError",
     "TemporalLeakageError",

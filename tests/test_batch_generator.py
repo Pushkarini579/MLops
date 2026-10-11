@@ -20,7 +20,7 @@ from src.data_engine.batch_generator import (
     BatchSlice,
     generate_chronological_batches,
 )
-from src.model_engine.trainer import (
+from src.data_engine.validator import (
     DEFAULT_DATE_COLUMN,
     DEFAULT_FEATURE_COLUMNS,
     DEFAULT_TARGET_COLUMN,
@@ -176,3 +176,45 @@ def test_batch_generator_immutability(committed_sample_df: pd.DataFrame):
     sample_copy = committed_sample_df.copy(deep=True)
     generate_chronological_batches(committed_sample_df, ref_days=60, batch_days=15)
     pd.testing.assert_frame_equal(committed_sample_df, sample_copy)
+
+
+def test_fresh_process_import_isolation():
+    """Regression test: verify fresh-process imports succeed without circular import errors."""
+    import subprocess
+    import sys
+
+    # 1. Fresh import of model_engine.trainer
+    cmd1 = [
+        sys.executable,
+        "-c",
+        "from src.model_engine.trainer import DEFAULT_FEATURE_COLUMNS; assert len(DEFAULT_FEATURE_COLUMNS) == 10",
+    ]
+    res1 = subprocess.run(cmd1, capture_output=True, text=True)
+    assert res1.returncode == 0, f"model_engine.trainer fresh import failed: {res1.stderr}"
+
+    # 2. Fresh import of data_engine.batch_generator
+    cmd2 = [
+        sys.executable,
+        "-c",
+        "from src.data_engine.batch_generator import generate_chronological_batches; assert callable(generate_chronological_batches)",
+    ]
+    res2 = subprocess.run(cmd2, capture_output=True, text=True)
+    assert res2.returncode == 0, f"data_engine.batch_generator fresh import failed: {res2.stderr}"
+
+    # 3. Fresh import of top-level model_engine
+    cmd3 = [
+        sys.executable,
+        "-c",
+        "import src.model_engine; assert hasattr(src.model_engine, 'DEFAULT_FEATURE_COLUMNS')",
+    ]
+    res3 = subprocess.run(cmd3, capture_output=True, text=True)
+    assert res3.returncode == 0, f"src.model_engine top-level fresh import failed: {res3.stderr}"
+
+    # 4. Fresh import of top-level data_engine
+    cmd4 = [
+        sys.executable,
+        "-c",
+        "import src.data_engine; assert hasattr(src.data_engine, 'DEFAULT_FEATURE_COLUMNS')",
+    ]
+    res4 = subprocess.run(cmd4, capture_output=True, text=True)
+    assert res4.returncode == 0, f"src.data_engine top-level fresh import failed: {res4.stderr}"

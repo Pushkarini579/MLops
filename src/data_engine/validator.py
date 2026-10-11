@@ -46,6 +46,21 @@ REQUIRED_COLUMNS: list[str] = [
     "is_stockout",
 ]
 
+DEFAULT_DATE_COLUMN: str = "dt"
+DEFAULT_TARGET_COLUMN: str = "is_stockout"
+DEFAULT_FEATURE_COLUMNS: list[str] = [
+    "store_id",
+    "product_id",
+    "city_id",
+    "management_group_id",
+    "first_category_id",
+    "second_category_id",
+    "third_category_id",
+    "discount",
+    "holiday_flag",
+    "activity_flag",
+]
+
 BUSINESS_KEY_COLUMNS: list[str] = ["dt", "store_id", "product_id"]
 
 DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")

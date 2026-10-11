@@ -13,9 +13,207 @@ import {
   RefreshCw,
   ArrowRight,
   Database,
+  Activity,
+  AlertTriangle,
+  Info,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
 import { getBatchesSummary, predictBatch, resetBatches } from '../services/api';
+
+/**
+ * Resolves visual styling configuration for backend drift status enums.
+ * Sources of truth: 'stable' | 'moderate' | 'drift_detected' | 'uninformative' | 'error' | 'excluded'
+ */
+function getDriftStatusConfig(status) {
+  switch (status) {
+    case 'stable':
+      return {
+        label: 'Stable Distribution',
+        shortLabel: 'Stable',
+        bg: 'bg-[#E6F8F0]',
+        text: 'text-[#20B981]',
+        border: 'border-[#20B981]/30',
+        icon: CheckCircle2,
+        variant: 'green',
+      };
+    case 'moderate':
+      return {
+        label: 'Moderate Shift',
+        shortLabel: 'Moderate',
+        bg: 'bg-[#FEF4E6]',
+        text: 'text-[#D97706]',
+        border: 'border-[#F59E0B]/30',
+        icon: AlertCircle,
+        variant: 'orange',
+      };
+    case 'drift_detected':
+      return {
+        label: 'Drift Detected',
+        shortLabel: 'Drift Detected',
+        bg: 'bg-[#FDECEE]',
+        text: 'text-[#F16B7A]',
+        border: 'border-[#F16B7A]/30',
+        icon: AlertTriangle,
+        variant: 'coral',
+      };
+    case 'uninformative':
+      return {
+        label: 'Uninformative',
+        shortLabel: 'Uninformative',
+        bg: 'bg-[#F4F7FB]',
+        text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]',
+        icon: Info,
+        variant: 'default',
+      };
+    case 'error':
+      return {
+        label: 'Evaluation Error',
+        shortLabel: 'Error',
+        bg: 'bg-[#FDECEE]',
+        text: 'text-[#C82333]',
+        border: 'border-[#F16B7A]/40',
+        icon: AlertCircle,
+        variant: 'coral',
+      };
+    case 'excluded':
+      return {
+        label: 'Excluded Identifier',
+        shortLabel: 'Excluded ID',
+        bg: 'bg-[#EEF3F8]',
+        text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]',
+        icon: Info,
+        variant: 'default',
+      };
+    default:
+      return {
+        label: status || 'Unknown',
+        shortLabel: status || 'Unknown',
+        bg: 'bg-[#EEF3F8]',
+        text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]',
+        icon: Info,
+        variant: 'default',
+      };
+  }
+}
+
+/**
+ * Resolves visual styling configuration for backend supervised performance status.
+ * Backend source of truth: 'healthy' | 'moderate_decay' | 'severe_decay' | 'degraded' | 'unlabeled'
+ */
+function getPerformanceStatusConfig(status) {
+  switch (status) {
+    case 'healthy':
+      return {
+        label: 'Healthy (Within Threshold)',
+        shortLabel: 'Healthy',
+        bg: 'bg-[#E6F8F0]',
+        text: 'text-[#20B981]',
+        border: 'border-[#20B981]/30',
+        icon: CheckCircle2,
+        variant: 'green',
+      };
+    case 'moderate_decay':
+      return {
+        label: 'Moderate Performance Decay',
+        shortLabel: 'Moderate Decay',
+        bg: 'bg-[#FEF4E6]',
+        text: 'text-[#D97706]',
+        border: 'border-[#F59E0B]/30',
+        icon: AlertCircle,
+        variant: 'orange',
+      };
+    case 'severe_decay':
+      return {
+        label: 'Severe Performance Decay',
+        shortLabel: 'Severe Decay',
+        bg: 'bg-[#FDECEE]',
+        text: 'text-[#F16B7A]',
+        border: 'border-[#F16B7A]/30',
+        icon: AlertTriangle,
+        variant: 'coral',
+      };
+    case 'degraded':
+      return {
+        label: 'Performance Degraded',
+        shortLabel: 'Degraded',
+        bg: 'bg-[#FDECEE]',
+        text: 'text-[#F16B7A]',
+        border: 'border-[#F16B7A]/30',
+        icon: AlertTriangle,
+        variant: 'coral',
+      };
+    case 'unlabeled':
+      return {
+        label: 'Labels Unavailable',
+        shortLabel: 'Awaiting Labels',
+        bg: 'bg-[#F4F7FB]',
+        text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]',
+        icon: Clock,
+        variant: 'default',
+      };
+    default:
+      return {
+        label: status || 'Unknown Status',
+        shortLabel: status || 'Unknown',
+        bg: 'bg-[#EEF3F8]',
+        text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]',
+        icon: Info,
+        variant: 'default',
+      };
+  }
+}
+
+/**
+ * Formats numeric PSI values safely.
+ */
+function formatPsiValue(psi) {
+  if (typeof psi === 'number' && !Number.isNaN(psi)) {
+    return psi.toFixed(4);
+  }
+  return '—';
+}
+
+/**
+ * Formats general numeric floats safely, displaying "N/A" on null/undefined.
+ */
+function formatFloatValue(val, digits = 4) {
+  if (typeof val === 'number' && !Number.isNaN(val)) {
+    return val.toFixed(digits);
+  }
+  return 'N/A';
+}
+
+/**
+ * Formats signed delta F1 values: delta_f1 = baseline_f1 - batch_f1.
+ * Positive value = performance declined; Negative value = performance improved.
+ */
+function formatDeltaF1(delta) {
+  if (typeof delta === 'number' && !Number.isNaN(delta)) {
+    const sign = delta > 0 ? '+' : '';
+    return `${sign}${delta.toFixed(4)}`;
+  }
+  return 'N/A';
+}
+
+/**
+ * Formats KS test p-values, rendering scientific notation for small asymptotic p-values.
+ */
+function formatKsPValue(pVal) {
+  if (typeof pVal === 'number' && !Number.isNaN(pVal)) {
+    if (pVal < 1e-4) {
+      return pVal.toExponential(2);
+    }
+    return pVal.toFixed(4);
+  }
+  return 'N/A';
+}
 
 export default function BatchSimulation({ modelStatus, onNavigate }) {
   const [summary, setSummary] = useState(null);
@@ -23,10 +221,20 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState(null);
   const [actionMessage, setActionMessage] = useState(null);
+  const [expandedExcluded, setExpandedExcluded] = useState({});
 
-  const fetchSummary = useCallback(async () => {
+  const toggleExcluded = (batchId) => {
+    setExpandedExcluded((prev) => ({
+      ...prev,
+      [batchId]: !prev[batchId],
+    }));
+  };
+
+  const fetchSummary = useCallback(async (isInitial = false) => {
     try {
-      setLoading(true);
+      if (!isInitial) {
+        setLoading(true);
+      }
       setError(null);
       const data = await getBatchesSummary();
       setSummary(data);
@@ -38,7 +246,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
   }, []);
 
   useEffect(() => {
-    fetchSummary();
+    fetchSummary(true);
   }, [fetchSummary]);
 
   async function handleProcessNextBatch() {
@@ -51,10 +259,25 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
     const batchToProcess = summary.next_batch_id;
     try {
       const response = await predictBatch(batchToProcess);
+      const driftSummary = response.drift
+        ? ` • Feature Drift: ${
+            response.drift.overall_status === 'stable'
+              ? `Stable (Max PSI: ${formatPsiValue(response.drift.max_monitored_feature_psi)})`
+              : `${response.drift.overall_status.toUpperCase()} (Max PSI: ${formatPsiValue(response.drift.max_monitored_feature_psi)})`
+          }`
+        : '';
+      const perfSummary = response.performance
+        ? ` • Performance: ${
+            response.performance.labels_available
+              ? `${response.performance.performance_status.toUpperCase()} (F1: ${formatFloatValue(response.performance.f1)}, ΔF1: ${formatDeltaF1(response.performance.delta_f1)})`
+              : 'Awaiting Labels'
+          }`
+        : '';
+
       setActionMessage(
         response.already_processed
-          ? `Batch ${batchToProcess} was already evaluated. Retrieved cached result.`
-          : `Batch ${batchToProcess} evaluated successfully (${response.result.start_date} to ${response.result.end_date}).`
+          ? `Batch ${batchToProcess} was already evaluated. Retrieved cached prediction, drift, and performance telemetry.`
+          : `Batch ${batchToProcess} evaluated successfully (${response.result.start_date} to ${response.result.end_date})${driftSummary}${perfSummary}.`
       );
       // Refresh summary to reflect updated state
       const updatedSummary = await getBatchesSummary();
@@ -97,7 +320,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
             Chronological Batch Simulation
           </h1>
           <p className="mt-1 text-xs text-[#526581]">
-            Simulated incoming data stream evaluated against the fixed Champion Model without retraining
+            Simulated incoming data stream evaluated against the fixed Champion Model with multi-signal drift and performance monitoring
           </p>
         </div>
 
@@ -221,7 +444,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                 </div>
                 <ArrowRight className="h-3 w-3 text-[#A0B0C0]" />
 
-                {/* Batch 1 Step */}
+                {/* Batch Step Badges */}
                 {summary.batches.map((b, idx) => {
                   const isDone = b.status === 'processed';
                   const isCurrent = !isDone && summary.next_batch_id === b.batch_id;
@@ -265,16 +488,16 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                     Reference Window (Days 1–60)
                   </h2>
                   <p className="text-[11px] text-[#7A8B9E]">
-                    Initial baseline training horizon — model architecture and parameters are fixed
+                    Initial baseline training horizon — fixed model architecture and drift reference distributions
                   </p>
                 </div>
               </div>
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E8F1FC] px-3 py-1 text-[11px] font-bold text-[#2878E5]">
-                <ShieldCheck className="h-3 w-3" /> Model Training Horizon
+                <ShieldCheck className="h-3 w-3" /> Baseline Horizon
               </span>
             </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 text-xs">
               <div className="neu-inset rounded-xl p-3">
                 <div className="text-[#7A8B9E] text-[11px]">Calendar Range</div>
                 <div className="mt-0.5 font-bold text-[#14213D]">
@@ -296,9 +519,17 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
               <div className="neu-inset rounded-xl p-3">
                 <div className="text-[#7A8B9E] text-[11px]">Stockout Incidence</div>
                 <div className="mt-0.5 font-bold text-[#14213D]">
-                  {summary.reference_window.stockout_incidence !== null
+                  {summary.reference_window.stockout_incidence !== null && summary.reference_window.stockout_incidence !== undefined
                     ? `${(summary.reference_window.stockout_incidence * 100).toFixed(2)}%`
                     : '—'}
+                </div>
+              </div>
+              <div className="neu-inset rounded-xl p-3">
+                <div className="text-[#7A8B9E] text-[11px]">Baseline F1 (Days 41–60)</div>
+                <div className="mt-0.5 font-bold text-[#2878E5] tabular-nums">
+                  {summary.reference_window.baseline_f1 !== null && summary.reference_window.baseline_f1 !== undefined
+                    ? summary.reference_window.baseline_f1.toFixed(4)
+                    : '0.6921'}
                 </div>
               </div>
             </div>
@@ -311,8 +542,10 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
             </h2>
 
             {summary.batches.map((batch) => {
-              const isProcessed = batch.status === 'processed' && batch.result;
+              const isProcessed = batch.status === 'processed' && Boolean(batch.result);
               const res = batch.result;
+              const drift = batch.drift;
+              const perf = batch.performance;
 
               return (
                 <div key={batch.batch_id} className="neu-card rounded-3xl p-6 sm:p-7 space-y-4">
@@ -338,12 +571,26 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                       </div>
                     </div>
 
-                    {/* Status Badge */}
-                    <div>
+                    {/* Status Badges */}
+                    <div className="flex items-center gap-2">
                       {isProcessed ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F8F0] px-3 py-1 text-[11px] font-bold text-[#20B981]">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Evaluated on Champion Model
-                        </span>
+                        <>
+                          {perf && (
+                            (() => {
+                              const perfCfg = getPerformanceStatusConfig(perf.performance_status);
+                              const PerfIcon = perfCfg.icon;
+                              return (
+                                <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold border ${perfCfg.bg} ${perfCfg.text} ${perfCfg.border}`}>
+                                  <PerfIcon className="h-3 w-3" />
+                                  <span>{perfCfg.shortLabel}</span>
+                                </span>
+                              );
+                            })()
+                          )}
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F8F0] px-3 py-1 text-[11px] font-bold text-[#20B981] border border-[#20B981]/30">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Evaluated
+                          </span>
+                        </>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#EEF3F8] px-3 py-1 text-[11px] font-semibold text-[#7A8B9E]">
                           <Clock className="h-3 w-3" /> Pending Evaluation
@@ -356,68 +603,643 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                   {isProcessed ? (
                     <div className="space-y-4">
                       {/* Metric Cards Row */}
-                      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+                      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-6">
                         <MetricCard
                           title="F1 Score"
-                          value={res.metrics.f1.toFixed(4)}
-                          subtitle="Harmonic Mean"
+                          value={
+                            perf?.labels_available && perf.f1 !== null
+                              ? perf.f1.toFixed(4)
+                              : res?.labels_available && res.metrics?.f1 !== null
+                              ? res.metrics.f1.toFixed(4)
+                              : 'N/A'
+                          }
+                          subtitle={
+                            perf?.baseline_f1
+                              ? `Baseline: ${perf.baseline_f1.toFixed(4)}`
+                              : 'Harmonic Mean'
+                          }
                           icon={BarChart2}
-                          variant="green"
+                          variant={perf?.labels_available ? 'green' : 'default'}
+                        />
+                        <MetricCard
+                          title="ΔF1 Decay"
+                          value={perf?.labels_available ? formatDeltaF1(perf.delta_f1) : 'N/A'}
+                          subtitle={
+                            perf?.labels_available
+                              ? perf.delta_f1 > 0
+                                ? 'Performance Drop'
+                                : 'Performance Stable'
+                              : 'Awaiting Labels'
+                          }
+                          icon={TrendingDown}
+                          variant={
+                            perf?.labels_available
+                              ? perf.performance_status === 'healthy'
+                                ? 'green'
+                                : perf.performance_status === 'moderate_decay'
+                                ? 'orange'
+                                : perf.performance_status === 'severe_decay' || perf.performance_status === 'degraded'
+                                ? 'coral'
+                                : 'default'
+                              : 'default'
+                          }
                         />
                         <MetricCard
                           title="Precision"
-                          value={res.metrics.precision.toFixed(4)}
+                          value={
+                            perf?.labels_available && perf.precision !== null
+                              ? perf.precision.toFixed(4)
+                              : res?.labels_available && res.metrics?.precision !== null
+                              ? res.metrics.precision.toFixed(4)
+                              : 'N/A'
+                          }
                           subtitle="Exactness"
                           icon={Target}
                           variant="blue"
                         />
                         <MetricCard
                           title="Recall"
-                          value={res.metrics.recall.toFixed(4)}
+                          value={
+                            perf?.labels_available && perf.recall !== null
+                              ? perf.recall.toFixed(4)
+                              : res?.labels_available && res.metrics?.recall !== null
+                              ? res.metrics.recall.toFixed(4)
+                              : 'N/A'
+                          }
                           subtitle="Completeness"
                           icon={Crosshair}
-                          variant="coral"
+                          variant="purple"
                         />
                         <MetricCard
                           title="Stockout Incidence"
-                          value={`${(res.stockout_incidence * 100).toFixed(2)}%`}
+                          value={
+                            perf?.labels_available && perf.stockout_incidence !== null
+                              ? `${(perf.stockout_incidence * 100).toFixed(2)}%`
+                              : res?.labels_available && res.stockout_incidence !== null
+                              ? `${(res.stockout_incidence * 100).toFixed(2)}%`
+                              : 'N/A'
+                          }
                           subtitle="Ground Truth Rate"
-                          icon={TrendingDown}
+                          icon={Activity}
                           variant="orange"
                         />
                         <MetricCard
-                          title="Inference Runtime"
-                          value={`${res.profile.duration_seconds.toFixed(3)}s`}
-                          subtitle={`Peak ${res.profile.peak_ram_mb.toFixed(1)} MB`}
-                          icon={Clock}
-                          variant="purple"
+                          title="Max Feature PSI"
+                          value={drift ? formatPsiValue(drift.max_monitored_feature_psi) : '—'}
+                          subtitle={
+                            drift
+                              ? drift.overall_status === 'stable'
+                                ? 'Stable Distribution'
+                                : drift.overall_status === 'moderate'
+                                ? 'Moderate Shift'
+                                : drift.overall_status === 'drift_detected'
+                                ? 'Drift Detected'
+                                : drift.overall_status
+                              : 'Awaiting Evaluation'
+                          }
+                          icon={ShieldCheck}
+                          variant={
+                            drift
+                              ? drift.overall_status === 'stable'
+                                ? 'green'
+                                : drift.overall_status === 'moderate'
+                                ? 'orange'
+                                : drift.overall_status === 'drift_detected'
+                                ? 'coral'
+                                : 'default'
+                              : 'default'
+                          }
                         />
                       </div>
 
                       {/* Diagnostic Breakdown */}
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
                         <div className="neu-inset rounded-xl p-3">
-                          <span className="text-[#7A8B9E]">Predicted Positive Rate:</span>{' '}
-                          <span className="font-bold text-[#14213D]">
-                            {(res.predicted_stockout_rate * 100).toFixed(2)}%
+                          <span className="text-[#7A8B9E] block text-[11px]">Inference Runtime</span>
+                          <span className="font-bold text-[#14213D] tabular-nums">
+                            {res.profile?.duration_seconds ? `${res.profile.duration_seconds.toFixed(3)}s` : '—'}
                           </span>
                         </div>
                         <div className="neu-inset rounded-xl p-3">
-                          <span className="text-[#7A8B9E]">Mean Positive Probability:</span>{' '}
-                          <span className="font-bold text-[#14213D]">
-                            {res.predictions_summary.mean_positive_probability
-                              ? res.predictions_summary.mean_positive_probability.toFixed(4)
-                              : '—'}
+                          <span className="text-[#7A8B9E] block text-[11px]">Peak RAM Usage</span>
+                          <span className="font-bold text-[#14213D] tabular-nums">
+                            {res.profile?.peak_ram_mb ? `${res.profile.peak_ram_mb.toFixed(1)} MB` : '—'}
                           </span>
                         </div>
                         <div className="neu-inset rounded-xl p-3">
-                          <span className="text-[#7A8B9E]">Predicted Stockouts:</span>{' '}
-                          <span className="font-bold text-[#14213D]">
-                            {res.predictions_summary.predicted_stockout_count.toLocaleString()} of{' '}
-                            {res.row_count.toLocaleString()}
+                          <span className="text-[#7A8B9E] block text-[11px]">Predicted Positive Rate</span>
+                          <span className="font-bold text-[#14213D] tabular-nums">
+                            {res.predicted_stockout_rate !== null ? `${(res.predicted_stockout_rate * 100).toFixed(2)}%` : '—'}
+                          </span>
+                        </div>
+                        <div className="neu-inset rounded-xl p-3">
+                          <span className="text-[#7A8B9E] block text-[11px]">Predicted Stockouts</span>
+                          <span className="font-bold text-[#14213D] tabular-nums">
+                            {res.predictions_summary?.predicted_stockout_count?.toLocaleString()} of {res.row_count?.toLocaleString()}
                           </span>
                         </div>
                       </div>
+
+                      {/* Cross-Signal Monitoring Matrix */}
+                      <div className="neu-card-subtle rounded-2xl p-5 border border-[#E2EAF4] space-y-4">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-[#E2EAF4]">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#E8F1FC] text-[#2878E5]">
+                              <Activity className="h-4 w-4" />
+                            </div>
+                            <div>
+                              <h4 className="text-xs font-bold text-[#14213D] uppercase tracking-wider">
+                                Multi-Signal Telemetry Decoupling Summary
+                              </h4>
+                              <p className="text-[11px] text-[#7A8B9E]">
+                                Independent observation of input feature drift (PSI / KS) alongside supervised predictive performance
+                              </p>
+                            </div>
+                          </div>
+                          <span className="rounded-full bg-[#EEF3F8] px-3 py-1 text-[11px] font-semibold text-[#526581]">
+                            Cross-Signal View
+                          </span>
+                        </div>
+
+                        {/* 4 Pillars Grid */}
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                          {/* Pillar 1: Feature Drift (PSI) */}
+                          <div className="rounded-xl bg-white p-3.5 border border-[#DFE7F1] shadow-xs space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold text-[#7A8B9E] uppercase">Feature Drift (PSI)</span>
+                              {(() => {
+                                const cfg = getDriftStatusConfig(drift?.overall_status);
+                                const Icon = cfg.icon;
+                                return (
+                                  <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border ${cfg.bg} ${cfg.text} ${cfg.border}`}>
+                                    <Icon className="h-2.5 w-2.5" />
+                                    <span>{cfg.shortLabel}</span>
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            <div className="text-lg font-bold text-[#14213D] tabular-nums">
+                              {drift ? `Max PSI: ${formatPsiValue(drift.max_monitored_feature_psi)}` : 'N/A'}
+                            </div>
+                            <p className="text-[11px] text-[#526581]">
+                              Binned population shift across {drift?.monitored_feature_count ?? 3} features vs. 60-day baseline.
+                            </p>
+                          </div>
+
+                          {/* Pillar 2: Continuous Shift (KS Test) */}
+                          <div className="rounded-xl bg-white p-3.5 border border-[#DFE7F1] shadow-xs space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold text-[#7A8B9E] uppercase">Continuous Shift (KS)</span>
+                              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold bg-[#EEF3F8] text-[#526581]">
+                                Two-Sample CDF
+                              </span>
+                            </div>
+                            <div className="text-lg font-bold text-[#14213D] tabular-nums">
+                              {drift?.feature_results?.discount?.ks_statistic !== null && drift?.feature_results?.discount?.ks_statistic !== undefined
+                                ? `D = ${drift.feature_results.discount.ks_statistic.toFixed(4)}`
+                                : 'N/A'}
+                            </div>
+                            <p className="text-[11px] text-[#526581]">
+                              {drift?.feature_results?.discount?.ks_p_value !== null && drift?.feature_results?.discount?.ks_p_value !== undefined
+                                ? `discount p-value: ${formatKsPValue(drift.feature_results.discount.ks_p_value)} (asymptotic)`
+                                : 'Continuous KS evaluated on discount'}
+                            </p>
+                          </div>
+
+                          {/* Pillar 3: Supervised Performance (F1 Decay) */}
+                          <div className="rounded-xl bg-white p-3.5 border border-[#DFE7F1] shadow-xs space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold text-[#7A8B9E] uppercase">Performance (ΔF1)</span>
+                              {(() => {
+                                const cfg = getPerformanceStatusConfig(perf?.performance_status);
+                                const Icon = cfg.icon;
+                                return (
+                                  <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border ${cfg.bg} ${cfg.text} ${cfg.border}`}>
+                                    <Icon className="h-2.5 w-2.5" />
+                                    <span>{cfg.shortLabel}</span>
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            <div className="text-lg font-bold text-[#14213D] tabular-nums">
+                              {perf?.labels_available ? (
+                                <span>
+                                  {formatDeltaF1(perf.delta_f1)}{' '}
+                                  <span className="text-xs font-normal text-[#526581]">
+                                    ({perf.f1 !== null ? perf.f1.toFixed(4) : 'N/A'})
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="text-[#7A8B9E]">N/A</span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#526581]">
+                              {perf?.labels_available
+                                ? `Compared to held-out baseline F1 (${perf.baseline_f1?.toFixed(4) ?? '0.6921'}).`
+                                : 'Labels unobserved; performance metrics bypassed.'}
+                            </p>
+                          </div>
+
+                          {/* Pillar 4: Label Availability */}
+                          <div className="rounded-xl bg-white p-3.5 border border-[#DFE7F1] shadow-xs space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold text-[#7A8B9E] uppercase">Ground Truth Labels</span>
+                              {perf?.labels_available ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#E6F8F0] px-2 py-0.5 text-[10px] font-bold text-[#20B981] border border-[#20B981]/30">
+                                  <CheckCircle2 className="h-2.5 w-2.5" />
+                                  <span>Available</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF8E6] px-2 py-0.5 text-[10px] font-bold text-[#D97706] border border-[#F59E0B]/30">
+                                  <Clock className="h-2.5 w-2.5" />
+                                  <span>Awaiting Labels</span>
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-lg font-bold text-[#14213D] tabular-nums">
+                              {perf?.labels_available ? (
+                                `${res.row_count?.toLocaleString()} Verified`
+                              ) : (
+                                <span className="text-[#D97706]">Delayed Feedback</span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#526581]">
+                              {perf?.labels_available
+                                ? 'Ground-truth stockouts present for supervised validation.'
+                                : 'Delayed label feedback prevents immediate performance verification.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Decoupling Explanation Note */}
+                        <div className="rounded-xl bg-[#F0F5FA] p-3 text-[11px] border border-[#DCE6F2] space-y-1">
+                          <div className="flex items-center gap-2 font-semibold text-[#14213D]">
+                            <Info className="h-3.5 w-3.5 text-[#2878E5] shrink-0" />
+                            <span>Multi-Signal Decoupling Principle</span>
+                          </div>
+                          <p className="text-[#526581] leading-relaxed">
+                            Input distribution stability (PSI/KS) and predictive classification accuracy (F1) operate as independent monitoring signals.
+                            A batch may demonstrate stable input distributions while simultaneously experiencing performance degradation (e.g. silent concept drift or shifting target prevalence),
+                            or conversely show feature distribution shifts without accuracy loss (virtual drift). Neither signal alone establishes the cause of another.
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Supervised Performance & Degradation Tracking Panel */}
+                      <div className="neu-card-subtle rounded-2xl p-5 border border-[#E2EAF4] space-y-4">
+                        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-[#E2EAF4]">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#E8F1FC] text-[#2878E5]">
+                              <Target className="h-4 w-4" />
+                            </div>
+                            <div>
+                              <h4 className="text-xs font-bold text-[#14213D] uppercase tracking-wider">
+                                Supervised Model Performance &amp; Degradation Tracking
+                              </h4>
+                              <p className="text-[11px] text-[#7A8B9E]">
+                                Tracking classification accuracy decay against held-out chronological reference baseline
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Performance Status Badges */}
+                          <div className="flex items-center gap-2">
+                            {(() => {
+                              const cfg = getPerformanceStatusConfig(perf?.performance_status);
+                              const Icon = cfg.icon;
+                              return (
+                                <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold border ${cfg.bg} ${cfg.text} ${cfg.border}`}>
+                                  <Icon className="h-3.5 w-3.5" />
+                                  <span>{cfg.label}</span>
+                                </span>
+                              );
+                            })()}
+                            {perf?.labels_available ? (
+                              <span className="rounded-full bg-[#E6F8F0] px-2.5 py-0.5 text-[10px] font-bold text-[#20B981] border border-[#20B981]/30">
+                                Labels Verified
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-[#FFF8E6] px-2.5 py-0.5 text-[10px] font-bold text-[#D97706] border border-[#F59E0B]/30">
+                                Labels Unavailable
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {perf?.labels_available ? (
+                          <div className="space-y-3">
+                            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Batch F1 Score</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {formatFloatValue(perf.f1)}
+                                </span>
+                              </div>
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Baseline F1 (Ref)</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {formatFloatValue(perf.baseline_f1)}
+                                </span>
+                              </div>
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">ΔF1 Shift</span>
+                                <span className={`font-bold tabular-nums text-sm ${perf.delta_f1 > 0 ? 'text-[#F16B7A]' : 'text-[#20B981]'}`}>
+                                  {formatDeltaF1(perf.delta_f1)}
+                                </span>
+                              </div>
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Decay Threshold</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {formatFloatValue(perf.decay_threshold, 2)}
+                                </span>
+                              </div>
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Precision / Recall</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {formatFloatValue(perf.precision)} / {formatFloatValue(perf.recall)}
+                                </span>
+                              </div>
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Stockout Incidence</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {perf.stockout_incidence !== null ? `${(perf.stockout_incidence * 100).toFixed(2)}%` : 'N/A'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {perf.message && (
+                              <div className="rounded-xl bg-[#F8FAFC] p-3 text-[11px] text-[#526581] border border-[#E2EAF4] flex items-center gap-2">
+                                <Info className="h-3.5 w-3.5 text-[#2878E5] shrink-0" />
+                                <span>{perf.message}</span>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="rounded-xl bg-[#FFF8E6] p-4 text-xs text-[#B45309] border border-[#F59E0B]/30 flex items-start gap-2.5">
+                            <Clock className="h-4 w-4 shrink-0 text-[#D97706] mt-0.5" />
+                            <div>
+                              <p className="font-bold">Awaiting Ground-Truth Labels</p>
+                              <p className="mt-1 text-[11px] text-[#92400E]">
+                                Ground-truth labels are currently unavailable for this slice. Unsupervised inference and feature drift detection completed successfully;
+                                supervised metrics (F1, Precision, Recall, Stockout Incidence, and ΔF1 decay) are displayed as N/A until labels arrive.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Feature Distribution Drift (PSI & KS) Section */}
+                      {drift && (
+                        <div className="neu-card-subtle rounded-2xl p-5 border border-[#E2EAF4] space-y-4">
+                          {/* Section Header */}
+                          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-[#E2EAF4]">
+                            <div className="flex items-center gap-2.5">
+                              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#E8F1FC] text-[#2878E5]">
+                                <ShieldCheck className="h-4 w-4" />
+                              </div>
+                              <div>
+                                <h4 className="text-xs font-bold text-[#14213D] uppercase tracking-wider">
+                                  Feature Distribution Drift (PSI &amp; KS Testing)
+                                </h4>
+                                <p className="text-[11px] text-[#7A8B9E]">
+                                  Comparing incoming batch feature distributions against fixed 60-day baseline horizon
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* Overall Status Badge & Feature Counts */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              {(() => {
+                                const cfg = getDriftStatusConfig(drift.overall_status);
+                                const StatusIcon = cfg.icon;
+                                return (
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold border ${cfg.bg} ${cfg.text} ${cfg.border}`}
+                                  >
+                                    <StatusIcon className="h-3.5 w-3.5" />
+                                    <span>{cfg.label}</span>
+                                  </span>
+                                );
+                              })()}
+
+                              <span className="rounded-full bg-[#EEF3F8] px-2.5 py-0.5 text-[10px] font-semibold text-[#526581]">
+                                {drift.monitored_feature_count} Monitored
+                              </span>
+                              <span className="rounded-full bg-[#EEF3F8] px-2.5 py-0.5 text-[10px] font-semibold text-[#7A8B9E]">
+                                {drift.excluded_feature_count} Excluded IDs
+                              </span>
+                              {drift.uninformative_feature_count > 0 && (
+                                <span className="rounded-full bg-[#FEF4E6] px-2.5 py-0.5 text-[10px] font-semibold text-[#D97706]">
+                                  {drift.uninformative_feature_count} Uninformative
+                                </span>
+                              )}
+                              {drift.error_feature_count > 0 && (
+                                <span className="rounded-full bg-[#FDECEE] px-2.5 py-0.5 text-[10px] font-semibold text-[#C82333]">
+                                  {drift.error_feature_count} Errors
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Threshold Configuration & KS Callout */}
+                          <div className="rounded-xl bg-[#F0F5FA] p-3 text-[11px] border border-[#DCE6F2] space-y-1.5">
+                            <div className="flex items-center gap-2 font-semibold text-[#14213D]">
+                              <Info className="h-3.5 w-3.5 text-[#2878E5] shrink-0" />
+                              <span>Monitoring Specifications &amp; KS Statistical Context</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[#526581]">
+                              <span>
+                                <strong className="text-[#20B981]">Stable PSI:</strong> &lt;{' '}
+                                {typeof drift.stable_threshold === 'number'
+                                  ? drift.stable_threshold.toFixed(2)
+                                  : '0.10'}
+                              </span>
+                              <span>
+                                <strong className="text-[#D97706]">Moderate Shift:</strong>{' '}
+                                {typeof drift.stable_threshold === 'number'
+                                  ? drift.stable_threshold.toFixed(2)
+                                  : '0.10'}{' '}
+                                &le; PSI &lt;{' '}
+                                {typeof drift.drift_threshold === 'number'
+                                  ? drift.drift_threshold.toFixed(2)
+                                  : '0.25'}
+                              </span>
+                              <span>
+                                <strong className="text-[#F16B7A]">Drift Detected:</strong> PSI &ge;{' '}
+                                {typeof drift.drift_threshold === 'number'
+                                  ? drift.drift_threshold.toFixed(2)
+                                  : '0.25'}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-[#7A8B9E] leading-relaxed border-t border-[#DFE7F1] pt-1.5">
+                              <strong>Kolmogorov–Smirnov (KS) Test:</strong> Evaluated for continuous feature (<code>discount</code>).
+                              Reports empirical supremum distance <span className="font-mono font-semibold text-[#14213D]">D</span> and asymptotic <span className="font-mono font-semibold text-[#14213D]">p-value</span>.
+                              With large sample sizes (N &gt; 8,000), tests have high statistical power where tiny shifts yield near-zero p-values;
+                              a small p-value alone does not prove actionable domain drift. Inspect effect size <span className="font-mono">D</span> alongside PSI.
+                            </p>
+                            {drift.evaluation_notes && (
+                              <p className="text-[10px] text-[#7A8B9E] italic border-t border-[#DFE7F1] pt-1.5">
+                                {drift.evaluation_notes}
+                              </p>
+                            )}
+                          </div>
+
+                          {/* Feature Breakdown Tables */}
+                          {(() => {
+                            const allResults = Object.values(drift.feature_results || {});
+                            const monitored = allResults.filter((f) => f.is_monitored);
+                            const excluded = allResults.filter((f) => !f.is_monitored);
+                            const isExpanded = Boolean(expandedExcluded[batch.batch_id]);
+
+                            return (
+                              <div className="space-y-3">
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-left text-xs min-w-[750px]">
+                                    <thead>
+                                      <tr className="border-b border-[#DFE7F1] text-[10px] font-bold uppercase tracking-wider text-[#7A8B9E]">
+                                        <th className="pb-2.5 pr-3">Feature Name</th>
+                                        <th className="pb-2.5 pr-3">Type</th>
+                                        <th className="pb-2.5 pr-3 text-center">Monitoring</th>
+                                        <th className="pb-2.5 pr-3 text-right">PSI Score</th>
+                                        <th className="pb-2.5 pr-3 text-center">PSI Status</th>
+                                        <th className="pb-2.5 pr-3 text-right">KS Statistic (D)</th>
+                                        <th className="pb-2.5 pr-3 text-right">KS p-value</th>
+                                        <th className="pb-2.5">Evaluation Context</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#EEF3F8]">
+                                      {monitored.map((feat) => {
+                                        const cfg = getDriftStatusConfig(feat.status);
+                                        const FeatIcon = cfg.icon;
+                                        return (
+                                          <tr key={feat.feature_name}>
+                                            <td className="py-2.5 pr-3 font-mono font-bold text-[#14213D]">
+                                              {feat.feature_name}
+                                            </td>
+                                            <td className="py-2.5 pr-3 text-[#526581]">
+                                              <span className="inline-block rounded-md bg-[#EEF3F8] px-2 py-0.5 text-[10px] font-medium text-[#526581]">
+                                                {feat.feature_type === 'continuous'
+                                                  ? 'Continuous (Quantiles)'
+                                                  : feat.feature_type === 'binary'
+                                                  ? 'Binary Flag'
+                                                  : feat.feature_type}
+                                              </span>
+                                            </td>
+                                            <td className="py-2.5 pr-3 text-center">
+                                              <span className="inline-block rounded-full bg-[#E6F8F0] px-2 py-0.5 text-[9px] font-bold text-[#20B981] border border-[#20B981]/30">
+                                                Monitored
+                                              </span>
+                                            </td>
+                                            <td className="py-2.5 pr-3 text-right tabular-nums font-bold text-[#14213D]">
+                                              {formatPsiValue(feat.psi)}
+                                            </td>
+                                            <td className="py-2.5 pr-3 text-center">
+                                              <span
+                                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border ${cfg.bg} ${cfg.text} ${cfg.border}`}
+                                              >
+                                                <FeatIcon className="h-2.5 w-2.5" />
+                                                <span>{cfg.shortLabel}</span>
+                                              </span>
+                                            </td>
+                                            <td className="py-2.5 pr-3 text-right tabular-nums font-semibold text-[#14213D]">
+                                              {feat.ks_statistic !== null && feat.ks_statistic !== undefined
+                                                ? feat.ks_statistic.toFixed(4)
+                                                : <span className="text-[#7A8B9E] font-normal">N/A</span>}
+                                            </td>
+                                            <td className="py-2.5 pr-3 text-right tabular-nums text-[#526581]">
+                                              {feat.ks_p_value !== null && feat.ks_p_value !== undefined
+                                                ? formatKsPValue(feat.ks_p_value)
+                                                : <span className="text-[#7A8B9E]">N/A</span>}
+                                            </td>
+                                            <td className="py-2.5 text-[11px] text-[#7A8B9E]">
+                                              {feat.message}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+
+                                {/* Secondary Collapsible Section for Excluded Identifiers */}
+                                {excluded.length > 0 && (
+                                  <div className="border-t border-[#E2EAF4] pt-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleExcluded(batch.batch_id)}
+                                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#526581] hover:text-[#14213D] transition-colors cursor-pointer"
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronUp className="h-3.5 w-3.5 text-[#2878E5]" />
+                                      ) : (
+                                        <ChevronDown className="h-3.5 w-3.5 text-[#2878E5]" />
+                                      )}
+                                      <span>
+                                        {isExpanded ? 'Hide' : 'Show'}{' '}
+                                        {excluded.length} Excluded Categorical Identifiers &amp; Bypassed Columns
+                                      </span>
+                                    </button>
+
+                                    {isExpanded && (
+                                      <div className="mt-2.5 overflow-x-auto rounded-xl bg-[#F8FAFC] p-3 border border-[#E2EAF4]">
+                                        <table className="w-full text-left text-xs min-w-[750px]">
+                                          <thead>
+                                            <tr className="border-b border-[#E2EAF4] text-[10px] font-bold uppercase tracking-wider text-[#8E9EAF]">
+                                              <th className="pb-2 pr-3">Column Name</th>
+                                              <th className="pb-2 pr-3">Classification</th>
+                                              <th className="pb-2 pr-3 text-center">Monitoring</th>
+                                              <th className="pb-2 pr-3 text-right">PSI</th>
+                                              <th className="pb-2 pr-3 text-center">Status</th>
+                                              <th className="pb-2 pr-3 text-right">KS (D)</th>
+                                              <th className="pb-2 pr-3 text-right">KS (p)</th>
+                                              <th className="pb-2">Exclusion Rationale</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-[#EEF3F8]">
+                                            {excluded.map((feat) => {
+                                              const cfg = getDriftStatusConfig(feat.status);
+                                              return (
+                                                <tr key={feat.feature_name}>
+                                                  <td className="py-2 pr-3 font-mono font-medium text-[#526581]">
+                                                    {feat.feature_name}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-[#8E9EAF] text-[10px]">
+                                                    {feat.feature_type}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-center">
+                                                    <span className="inline-block rounded-full bg-[#EEF3F8] px-2 py-0.5 text-[9px] font-medium text-[#7A8B9E]">
+                                                      Excluded
+                                                    </span>
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-right tabular-nums text-[#8E9EAF]">
+                                                    {formatPsiValue(feat.psi)}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-center">
+                                                    <span
+                                                      className={`inline-block rounded-full px-2 py-0.5 text-[9px] font-semibold ${cfg.bg} ${cfg.text}`}
+                                                    >
+                                                      {cfg.shortLabel}
+                                                    </span>
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-right text-[#8E9EAF]">N/A</td>
+                                                  <td className="py-2 pr-3 text-right text-[#8E9EAF]">N/A</td>
+                                                  <td className="py-2 text-[10px] text-[#8E9EAF]">
+                                                    {feat.message}
+                                                  </td>
+                                                </tr>
+                                              );
+                                            })}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="rounded-2xl bg-[#F4F7FB] p-5 text-center text-xs text-[#7A8B9E] border border-[#E2EAF4]">
@@ -439,74 +1261,163 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
               <div className="flex items-center gap-2 pb-3 border-b border-[#DFE7F1]">
                 <BarChart2 className="h-4 w-4 text-[#2878E5]" />
                 <h3 className="text-sm font-bold text-[#14213D]">
-                  Sequential Chronological Comparison
+                  Sequential Chronological Multi-Signal Comparison
                 </h3>
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
+                <table className="w-full text-left text-xs min-w-[950px]">
                   <thead>
                     <tr className="border-b border-[#DFE7F1] text-[11px] font-bold uppercase tracking-wider text-[#7A8B9E]">
-                      <th className="pb-3 pr-4">Slice</th>
-                      <th className="pb-3 pr-4">Dates</th>
-                      <th className="pb-3 pr-4 text-right">Rows</th>
-                      <th className="pb-3 pr-4 text-right">Stockout Rate</th>
-                      <th className="pb-3 pr-4 text-right">F1 Score</th>
-                      <th className="pb-3 pr-4 text-right">Precision</th>
-                      <th className="pb-3 pr-4 text-right">Recall</th>
+                      <th className="pb-3 pr-3">Slice</th>
+                      <th className="pb-3 pr-3">Dates</th>
+                      <th className="pb-3 pr-3 text-right">Rows</th>
+                      <th className="pb-3 pr-3 text-right">Stockout Rate</th>
+                      <th className="pb-3 pr-3 text-right">F1 Score</th>
+                      <th className="pb-3 pr-3 text-right">ΔF1 Shift</th>
+                      <th className="pb-3 pr-3 text-center">Performance</th>
+                      <th className="pb-3 pr-3 text-right">Max PSI</th>
+                      <th className="pb-3 pr-3 text-center">Drift Status</th>
+                      <th className="pb-3 pr-3 text-right">discount KS (D)</th>
+                      <th className="pb-3 pr-3 text-center">Labels</th>
                       <th className="pb-3 text-right">Duration</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EEF3F8]">
                     {/* Reference row */}
                     <tr>
-                      <td className="py-3 pr-4 font-bold text-[#2878E5]">Reference Window</td>
-                      <td className="py-3 pr-4 text-[#526581]">
+                      <td className="py-3 pr-3 font-bold text-[#2878E5]">Reference Window</td>
+                      <td className="py-3 pr-3 text-[#526581]">
                         {summary.reference_window.start_date} to {summary.reference_window.end_date}
                       </td>
-                      <td className="py-3 pr-4 text-right tabular-nums text-[#14213D]">
+                      <td className="py-3 pr-3 text-right tabular-nums text-[#14213D]">
                         {summary.reference_window.row_count.toLocaleString()}
                       </td>
-                      <td className="py-3 pr-4 text-right tabular-nums text-[#14213D]">
-                        {summary.reference_window.stockout_incidence !== null
+                      <td className="py-3 pr-3 text-right tabular-nums text-[#14213D]">
+                        {summary.reference_window.stockout_incidence !== null && summary.reference_window.stockout_incidence !== undefined
                           ? `${(summary.reference_window.stockout_incidence * 100).toFixed(2)}%`
                           : '—'}
                       </td>
-                      <td className="py-3 pr-4 text-right text-[#7A8B9E]">—</td>
-                      <td className="py-3 pr-4 text-right text-[#7A8B9E]">—</td>
-                      <td className="py-3 pr-4 text-right text-[#7A8B9E]">—</td>
+                      <td className="py-3 pr-3 text-right tabular-nums font-semibold text-[#2878E5]">
+                        {summary.reference_window.baseline_f1 !== null && summary.reference_window.baseline_f1 !== undefined
+                          ? summary.reference_window.baseline_f1.toFixed(4)
+                          : '0.6921'}
+                      </td>
+                      <td className="py-3 pr-3 text-right text-[#7A8B9E]">Baseline</td>
+                      <td className="py-3 pr-3 text-center">
+                        <span className="inline-block rounded-full bg-[#E8F1FC] px-2 py-0.5 text-[10px] font-semibold text-[#2878E5]">
+                          Reference
+                        </span>
+                      </td>
+                      <td className="py-3 pr-3 text-right text-[#7A8B9E]">Baseline</td>
+                      <td className="py-3 pr-3 text-center">
+                        <span className="inline-block rounded-full bg-[#E8F1FC] px-2 py-0.5 text-[10px] font-semibold text-[#2878E5]">
+                          Baseline
+                        </span>
+                      </td>
+                      <td className="py-3 pr-3 text-right text-[#7A8B9E]">Baseline</td>
+                      <td className="py-3 pr-3 text-center">
+                        <span className="inline-block rounded-full bg-[#E6F8F0] px-2 py-0.5 text-[10px] font-bold text-[#20B981]">
+                          Verified
+                        </span>
+                      </td>
                       <td className="py-3 text-right text-[#7A8B9E]">Training</td>
                     </tr>
 
                     {/* Batches rows */}
-                    {summary.batches.map((b) => (
-                      <tr key={b.batch_id}>
-                        <td className="py-3 pr-4 font-bold text-[#14213D]">
-                          Batch {b.batch_id}
-                        </td>
-                        <td className="py-3 pr-4 text-[#526581]">
-                          {b.start_date} to {b.end_date}
-                        </td>
-                        <td className="py-3 pr-4 text-right tabular-nums text-[#14213D]">
-                          {b.row_count.toLocaleString()}
-                        </td>
-                        <td className="py-3 pr-4 text-right tabular-nums text-[#14213D]">
-                          {b.result ? `${(b.result.stockout_incidence * 100).toFixed(2)}%` : '—'}
-                        </td>
-                        <td className="py-3 pr-4 text-right tabular-nums font-bold text-[#20B981]">
-                          {b.result ? b.result.metrics.f1.toFixed(4) : '—'}
-                        </td>
-                        <td className="py-3 pr-4 text-right tabular-nums text-[#14213D]">
-                          {b.result ? b.result.metrics.precision.toFixed(4) : '—'}
-                        </td>
-                        <td className="py-3 pr-4 text-right tabular-nums text-[#14213D]">
-                          {b.result ? b.result.metrics.recall.toFixed(4) : '—'}
-                        </td>
-                        <td className="py-3 text-right tabular-nums text-[#526581]">
-                          {b.result ? `${b.result.profile.duration_seconds.toFixed(3)}s` : 'Pending'}
-                        </td>
-                      </tr>
-                    ))}
+                    {summary.batches.map((b) => {
+                      const d = b.drift;
+                      const p = b.performance;
+                      const driftCfg = d ? getDriftStatusConfig(d.overall_status) : null;
+                      const perfCfg = p ? getPerformanceStatusConfig(p.performance_status) : null;
+
+                      return (
+                        <tr key={b.batch_id}>
+                          <td className="py-3 pr-3 font-bold text-[#14213D]">
+                            Batch {b.batch_id}
+                          </td>
+                          <td className="py-3 pr-3 text-[#526581]">
+                            {b.start_date} to {b.end_date}
+                          </td>
+                          <td className="py-3 pr-3 text-right tabular-nums text-[#14213D]">
+                            {b.row_count.toLocaleString()}
+                          </td>
+                          <td className="py-3 pr-3 text-right tabular-nums text-[#14213D]">
+                            {p?.labels_available && p.stockout_incidence !== null
+                              ? `${(p.stockout_incidence * 100).toFixed(2)}%`
+                              : b.result?.labels_available && b.result.stockout_incidence !== null
+                              ? `${(b.result.stockout_incidence * 100).toFixed(2)}%`
+                              : '—'}
+                          </td>
+                          <td className="py-3 pr-3 text-right tabular-nums font-bold text-[#14213D]">
+                            {p?.labels_available && p.f1 !== null
+                              ? p.f1.toFixed(4)
+                              : b.result?.labels_available && b.result.metrics?.f1 !== null
+                              ? b.result.metrics.f1.toFixed(4)
+                              : 'N/A'}
+                          </td>
+                          <td className="py-3 pr-3 text-right tabular-nums font-bold">
+                            {p?.labels_available ? (
+                              <span className={p.delta_f1 > 0 ? 'text-[#F16B7A]' : 'text-[#20B981]'}>
+                                {formatDeltaF1(p.delta_f1)}
+                              </span>
+                            ) : (
+                              <span className="text-[#7A8B9E]">N/A</span>
+                            )}
+                          </td>
+                          <td className="py-3 pr-3 text-center">
+                            {perfCfg ? (
+                              <span
+                                className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold border ${perfCfg.bg} ${perfCfg.text} ${perfCfg.border}`}
+                              >
+                                {perfCfg.shortLabel}
+                              </span>
+                            ) : (
+                              <span className="text-[#7A8B9E]">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 pr-3 text-right tabular-nums font-bold text-[#14213D]">
+                            {d && typeof d.max_monitored_feature_psi === 'number'
+                              ? d.max_monitored_feature_psi.toFixed(4)
+                              : '—'}
+                          </td>
+                          <td className="py-3 pr-3 text-center">
+                            {driftCfg ? (
+                              <span
+                                className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold border ${driftCfg.bg} ${driftCfg.text} ${driftCfg.border}`}
+                              >
+                                {driftCfg.shortLabel}
+                              </span>
+                            ) : (
+                              <span className="text-[#7A8B9E]">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 pr-3 text-right tabular-nums text-[#14213D]">
+                            {d?.feature_results?.discount?.ks_statistic !== null && d?.feature_results?.discount?.ks_statistic !== undefined
+                              ? d.feature_results.discount.ks_statistic.toFixed(4)
+                              : <span className="text-[#7A8B9E]">N/A</span>}
+                          </td>
+                          <td className="py-3 pr-3 text-center">
+                            {p ? (
+                              p.labels_available ? (
+                                <span className="inline-block rounded-full bg-[#E6F8F0] px-2 py-0.5 text-[10px] font-semibold text-[#20B981]">
+                                  Yes
+                                </span>
+                              ) : (
+                                <span className="inline-block rounded-full bg-[#FFF8E6] px-2 py-0.5 text-[10px] font-semibold text-[#D97706]">
+                                  No
+                                </span>
+                              )
+                            ) : (
+                              <span className="text-[#7A8B9E]">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 text-right tabular-nums text-[#526581]">
+                            {b.result ? `${b.result.profile.duration_seconds.toFixed(3)}s` : 'Pending'}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
