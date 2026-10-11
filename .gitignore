@@ -1,0 +1,27 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+venv/
+.venv/
+env/
+
+# Data folders: Ignore large raw and processed datasets
+data/raw/*
+!data/raw/.gitkeep
+!data/raw/sample_*.csv
+data/processed/*
+!data/processed/.gitkeep
+
+# Model store: Ignore heavy binary weights
+models_store/*.joblib
+!models_store/.gitkeep
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.lnk
+.vscode/
+.idea/
