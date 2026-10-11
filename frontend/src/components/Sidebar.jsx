@@ -3,6 +3,7 @@ import {
   Home,
   Database,
   BarChart2,
+  Layers,
   Server,
   Cpu,
 } from 'lucide-react';
@@ -28,6 +29,11 @@ export default function Sidebar({
       id: 'training',
       label: 'Model Training',
       icon: BarChart2,
+    },
+    {
+      id: 'batches',
+      label: 'Batch Simulation',
+      icon: Layers,
     },
   ];
 

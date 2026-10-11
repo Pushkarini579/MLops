@@ -100,3 +100,34 @@ export async function trainBaselineUpload(file) {
   }
   return data;
 }
+
+export async function getBatchesSummary() {
+  const res = await fetch(`${API_BASE}/batches/summary`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to fetch batches summary (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function predictBatch(batchId) {
+  const res = await fetch(`${API_BASE}/batches/${batchId}/predict`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `Failed to evaluate batch ${batchId}`);
+  }
+  return data;
+}
+
+export async function resetBatches() {
+  const res = await fetch(`${API_BASE}/batches/reset`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || 'Failed to reset batch simulation');
+  }
+  return data;
+}

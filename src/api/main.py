@@ -22,6 +22,22 @@ from src.data_engine.validator import (
     SchemaValidationError,
     validate_dataset,
 )
+from src.data_engine.batch_generator import (
+    BatchGenerationError,
+    BatchMetadata,
+    BatchSlice,
+    generate_chronological_batches,
+)
+from src.data_engine.temporal import (
+    TemporalLeakageError,
+    TemporalOrderError,
+    TemporalValidationError,
+)
+from src.model_engine.evaluator import (
+    BatchPredictionResult,
+    ModelEvaluationError,
+    score_batch,
+)
 from src.model_engine.trainer import (
     DEFAULT_DATE_COLUMN,
     DEFAULT_FEATURE_COLUMNS,
@@ -60,6 +76,11 @@ app.add_middleware(
 def get_configured_model_path() -> Path:
     """Resolve model artifact path, allowing test isolation override."""
     return Path(os.environ.get("SMARTRETRAIN_MODEL_PATH", DEFAULT_MODEL_PATH))
+
+
+# In-memory batch execution storage (batch_id -> BatchPredictionResult)
+# Preserves chronological batch inference states in memory without requiring a database in Iteration 2.
+PROCESSED_BATCHES: dict[int, BatchPredictionResult] = {}
 
 
 class TrainRequest(BaseModel):
@@ -316,3 +337,182 @@ async def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[s
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Unexpected training error: {e}",
         )
+
+
+@app.get("/api/batches/summary")
+def get_batches_summary() -> dict[str, Any]:
+    """Inspect reference training window and sequential evaluation batches.
+
+    Returns deterministic partition bounds without marking any pending batches as completed.
+    """
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
+        )
+
+    try:
+        df = pd.read_csv(SAMPLE_PATH)
+        ref_df, batches = generate_chronological_batches(df)
+
+        ref_date_series = ref_df[DEFAULT_DATE_COLUMN]
+        ref_stockout_rate = (
+            float(ref_df[DEFAULT_TARGET_COLUMN].mean())
+            if DEFAULT_TARGET_COLUMN in ref_df.columns
+            else None
+        )
+
+        reference_window = {
+            "row_count": len(ref_df),
+            "start_date": str(ref_date_series.min()),
+            "end_date": str(ref_date_series.max()),
+            "unique_dates": int(ref_date_series.nunique()),
+            "stockout_incidence": round(ref_stockout_rate, 4) if ref_stockout_rate is not None else None,
+        }
+
+        batch_list = []
+        next_batch_id = None
+        for b in batches:
+            b_id = b.metadata.batch_id
+            is_processed = b_id in PROCESSED_BATCHES
+            if not is_processed and next_batch_id is None:
+                next_batch_id = b_id
+
+            b_dict = {
+                "batch_id": b_id,
+                "start_date": b.metadata.start_date,
+                "end_date": b.metadata.end_date,
+                "row_count": b.metadata.row_count,
+                "unique_dates": b.metadata.unique_dates,
+                "status": "processed" if is_processed else "pending",
+                "result": PROCESSED_BATCHES[b_id].to_dict() if is_processed else None,
+            }
+            batch_list.append(b_dict)
+
+        model_path = get_configured_model_path()
+        model_ready = model_path.is_file()
+
+        return {
+            "dataset_source": "Development Sample (FreshRetailNet-50K)",
+            "total_rows": len(df),
+            "reference_window": reference_window,
+            "batches": batch_list,
+            "total_batches": len(batches),
+            "processed_count": len(PROCESSED_BATCHES),
+            "next_batch_id": next_batch_id,
+            "model_ready": model_ready,
+        }
+    except (TemporalValidationError, BatchGenerationError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch generation failed: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate batch summary: {e}",
+        )
+
+
+@app.post("/api/batches/{batch_id}/predict")
+def predict_batch(batch_id: int) -> dict[str, Any]:
+    """Score incoming chronological batch slice using the fixed Champion baseline model.
+
+    Enforces strict chronological sequence: Batch 1 must be processed before Batch 2.
+    Safe against repeated requests (idempotent duplicate detection).
+    """
+    if batch_id < 1 or batch_id > 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid batch ID {batch_id}. Expected batch 1 or 2.",
+        )
+
+    # Check model artifact availability
+    model_path = get_configured_model_path()
+    if not model_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Champion baseline model not found at {model_path}. Train baseline model before processing batches.",
+        )
+
+    # Enforce strict chronological order
+    if batch_id > 1 and (batch_id - 1) not in PROCESSED_BATCHES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Chronological order violation: Batch {batch_id - 1} must be evaluated before Batch {batch_id}.",
+        )
+
+    # Idempotent response if already processed
+    if batch_id in PROCESSED_BATCHES:
+        cached_result = PROCESSED_BATCHES[batch_id]
+        return {
+            "success": True,
+            "already_processed": True,
+            "batch_id": batch_id,
+            "message": f"Batch {batch_id} has already been evaluated against Champion Model v1.",
+            "result": cached_result.to_dict(),
+        }
+
+    # Load model (strictly read-only)
+    try:
+        model = load_trained_model(model_path)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load baseline model artifact: {e}",
+        )
+
+    # Load sample data and generate target batch slice
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
+        )
+
+    try:
+        df = pd.read_csv(SAMPLE_PATH)
+        _, batches = generate_chronological_batches(df)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error generating chronological batches: {e}",
+        )
+
+    target_batch = next((b for b in batches if b.metadata.batch_id == batch_id), None)
+    if target_batch is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Batch {batch_id} not found in generated slices.",
+        )
+
+    # Score fixed model on batch
+    try:
+        eval_result = score_batch(model, target_batch)
+        PROCESSED_BATCHES[batch_id] = eval_result
+        return {
+            "success": True,
+            "already_processed": False,
+            "batch_id": batch_id,
+            "message": f"Batch {batch_id} ({eval_result.start_date} to {eval_result.end_date}) successfully scored against Champion Model v1.",
+            "result": eval_result.to_dict(),
+        }
+    except ModelEvaluationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Model evaluation failed on Batch {batch_id}: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected error during batch inference: {e}",
+        )
+
+
+@app.post("/api/batches/reset")
+def reset_batch_simulation() -> dict[str, Any]:
+    """Reset the in-memory batch simulation stream state."""
+    PROCESSED_BATCHES.clear()
+    return {
+        "success": True,
+        "message": "Chronological batch simulation stream reset successfully.",
+    }

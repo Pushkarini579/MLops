@@ -325,14 +325,23 @@ export default function Overview({
                 </div>
               </div>
 
-              <div className="mt-4 flex justify-end">
+              <div className="mt-4 flex items-center justify-between">
                 <button
                   onClick={() => setShowPathDetails(!showPathDetails)}
                   className="neu-pill flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-[#14213D] hover:bg-slate-50 transition-colors cursor-pointer"
                 >
                   <Folder className="h-3.5 w-3.5 text-[#526581]" />
-                  <span>{showPathDetails ? 'Hide Path' : 'Open Folder'}</span>
+                  <span>{showPathDetails ? 'Hide Path' : 'Artifact Path'}</span>
                 </button>
+                {modelStatus?.exists && (
+                  <button
+                    onClick={() => onNavigate('batches')}
+                    className="neu-pill flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-[#2878E5] hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
+                    <span>Run Batch Stream</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                )}
               </div>
 
               {showPathDetails && (

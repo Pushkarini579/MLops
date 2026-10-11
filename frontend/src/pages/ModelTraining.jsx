@@ -14,6 +14,7 @@ import {
   BarChart2,
   Target,
   Crosshair,
+  ArrowRight,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
 import { trainBaselineSample, trainBaselineUpload, getModelStatus } from '../services/api';
@@ -24,6 +25,7 @@ export default function ModelTraining({
   onModelStatusUpdate,
   onTrainingSuccess,
   activeDatasetFile,
+  onNavigate,
 }) {
   const [training, setTraining] = useState(false);
   const [error, setError] = useState(null);
@@ -246,8 +248,17 @@ export default function ModelTraining({
                   <span className="text-[#7A8B9E]">Features:</span>
                   <span className="font-semibold text-[#14213D]">10 Engineered Features</span>
                 </div>
-                <div className="mt-2 pt-2 border-t border-[#DFE7F1] text-[11px] text-[#526581]">
-                  Artifact is verified ready for downstream inference scoring.
+                <div className="mt-2 pt-2 border-t border-[#DFE7F1] flex items-center justify-between text-[11px] text-[#526581]">
+                  <span>Artifact is verified ready for downstream inference scoring.</span>
+                  {onNavigate && (
+                    <button
+                      onClick={() => onNavigate('batches')}
+                      className="inline-flex items-center gap-1 font-semibold text-[#2878E5] hover:underline cursor-pointer"
+                    >
+                      <span>Run Batch Stream</span>
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

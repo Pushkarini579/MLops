@@ -5,6 +5,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import Overview from './pages/Overview';
 import DatasetValidation from './pages/DatasetValidation';
 import ModelTraining from './pages/ModelTraining';
+import BatchSimulation from './pages/BatchSimulation';
 import { checkHealth, getModelStatus, getSampleSummary } from './services/api';
 
 /**
@@ -14,11 +15,13 @@ function getRouteFromLocation() {
   const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase().trim();
   if (hash === 'dataset' || hash === 'dataset-validation') return 'dataset';
   if (hash === 'training' || hash === 'model-training') return 'training';
+  if (hash === 'batches' || hash === 'batch-simulation') return 'batches';
   if (hash === 'overview') return 'overview';
 
   const path = window.location.pathname.replace(/^\//, '').toLowerCase().trim();
   if (path === 'dataset' || path === 'dataset-validation') return 'dataset';
   if (path === 'training' || path === 'model-training') return 'training';
+  if (path === 'batches' || path === 'batch-simulation') return 'batches';
 
   return 'overview';
 }
@@ -95,6 +98,8 @@ export default function App() {
         return 'Dataset & Validation';
       case 'training':
         return 'Model Training';
+      case 'batches':
+        return 'Chronological Batch Simulation';
       case 'overview':
       default:
         return 'Overview';
@@ -149,6 +154,14 @@ export default function App() {
                   onModelStatusUpdate={setModelStatus}
                   onTrainingSuccess={(runResult) => setLatestRun(runResult)}
                   activeDatasetFile={activeDatasetFile}
+                  onNavigate={handleNavigate}
+                />
+              )}
+
+              {currentView === 'batches' && (
+                <BatchSimulation
+                  modelStatus={modelStatus}
+                  onNavigate={handleNavigate}
                 />
               )}
             </ErrorBoundary>
