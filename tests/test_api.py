@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import joblib
 import pandas as pd
 import pytest
@@ -826,3 +827,471 @@ def test_api_strict_json_compliance_for_performance_and_ks(isolate_model_path: P
     sum_text = summary_resp.text
     assert "NaN" not in sum_text
     assert "Infinity" not in sum_text
+
+
+# ==============================================================================
+# Iteration 5 Stage 5D: Retraining Policy Gate API Integration Tests
+# ==============================================================================
+
+
+def test_api_batches_summary_and_predict_includes_policy_structure(isolate_model_path: Path):
+    """Verify GET /api/batches/summary and POST /api/batches/1/predict return structured policy decision."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Before processing: both batches pending, policy must be None
+    summary_initial = client.get("/api/batches/summary").json()
+    assert summary_initial["batches"][0]["policy"] is None
+    assert summary_initial["batches"][1]["policy"] is None
+
+    # Process Batch 1
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    data1 = res1.json()
+
+    assert "policy" in data1
+    policy = data1["policy"]
+    assert isinstance(policy, dict)
+    assert policy["action"] in ["SKIP", "WAIT", "APPROVE_RETRAINING"]
+    assert isinstance(policy["rule_key"], str)
+    assert isinstance(policy["reason"], str)
+    assert isinstance(policy["signals"], dict)
+    assert policy["batch_id"] == 1
+
+    # Verify signals structure
+    sig = policy["signals"]
+    assert "delta_f1" in sig
+    assert "max_monitored_psi" in sig
+    assert "drift_status" in sig
+    assert "labels_available" in sig
+    assert "is_performance_degraded" in sig
+    assert "is_drift_detected" in sig
+    assert "is_moderate_drift" in sig
+    assert isinstance(sig["drifted_features"], list)
+    assert isinstance(sig["moderate_features"], list)
+
+    # After processing: batch 1 has policy dict in summary, batch 2 remains None
+    summary_after = client.get("/api/batches/summary").json()
+    assert summary_after["batches"][0]["policy"] is not None
+    assert summary_after["batches"][0]["policy"]["action"] == policy["action"]
+    assert summary_after["batches"][1]["policy"] is None
+
+
+def test_api_batch_predict_policy_silent_concept_drift_on_historical_batch_1(isolate_model_path: Path):
+    """Verify runtime evaluation of Historical Batch 1 returns APPROVE_RETRAINING with SILENT_CONCEPT_DRIFT.
+
+    Under default decay_threshold = 0.15, Batch 1 exhibits delta_f1 >= 0.15 with stable features (PSI < 0.10).
+    """
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+    if not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Production model not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res = client.post("/api/batches/1/predict")
+    assert res.status_code == 200
+    policy = res.json()["policy"]
+
+    assert policy["action"] == "APPROVE_RETRAINING"
+    assert policy["rule_key"] == "SILENT_CONCEPT_DRIFT"
+    assert "APPROVE_RETRAINING" in policy["reason"]
+    assert policy["signals"]["is_performance_degraded"] is True
+    assert policy["signals"]["is_drift_detected"] is False
+    assert policy["signals"]["labels_available"] is True
+
+
+def test_api_batch_predict_policy_custom_decay_threshold_returns_skip(isolate_model_path: Path):
+    """Verify configurable decay_threshold parameter: setting threshold above delta_f1 yields SKIP/SYSTEM_HEALTHY."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+    if not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Production model not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Batch 1 delta_f1 is ~0.1930. Setting decay_threshold=0.30 makes performance healthy -> SKIP/SYSTEM_HEALTHY
+    res = client.post("/api/batches/1/predict?decay_threshold=0.30")
+    assert res.status_code == 200
+    policy = res.json()["policy"]
+
+    assert policy["action"] == "SKIP"
+    assert policy["rule_key"] == "SYSTEM_HEALTHY"
+    assert "System Healthy" in policy["reason"]
+    assert policy["signals"]["is_performance_degraded"] is False
+    assert policy["signals"]["is_drift_detected"] is False
+
+
+def test_api_batch_predict_policy_query_validation_errors(isolate_model_path: Path):
+    """Verify API validates policy threshold query parameters and rejects invalid values with 400."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Negative decay threshold
+    res_neg = client.post("/api/batches/1/predict?decay_threshold=-0.05")
+    assert res_neg.status_code == 400
+    assert "decay_threshold must be a non-negative" in res_neg.json()["detail"]
+
+    # Negative stable psi threshold
+    res_neg_stable = client.post("/api/batches/1/predict?stable_psi_threshold=-0.10")
+    assert res_neg_stable.status_code == 400
+    assert "stable_psi_threshold must be a non-negative" in res_neg_stable.json()["detail"]
+
+    # Inverted psi thresholds: drift <= stable
+    res_inv = client.post("/api/batches/1/predict?drift_psi_threshold=0.08&stable_psi_threshold=0.10")
+    assert res_inv.status_code == 400
+    assert "must strictly exceed" in res_inv.json()["detail"]
+
+
+def test_api_batch_reset_clears_policy_cache(isolate_model_path: Path):
+    """Verify POST /api/batches/reset clears all cached policy decisions."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Evaluate batch 1
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    assert res1.json()["policy"] is not None
+
+    s1 = client.get("/api/batches/summary").json()
+    assert s1["batches"][0]["policy"] is not None
+
+    # Reset
+    res_reset = client.post("/api/batches/reset")
+    assert res_reset.status_code == 200
+
+    s2 = client.get("/api/batches/summary").json()
+    assert s2["batches"][0]["policy"] is None
+    assert s2["batches"][1]["policy"] is None
+
+
+def test_api_batch_idempotent_cached_policy_decision(isolate_model_path: Path):
+    """Verify duplicate predict request on already-evaluated batch returns cached policy decision."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res_first = client.post("/api/batches/1/predict")
+    assert res_first.status_code == 200
+    first_policy = res_first.json()["policy"]
+
+    res_second = client.post("/api/batches/1/predict")
+    assert res_second.status_code == 200
+    assert res_second.json()["already_processed"] is True
+    second_policy = res_second.json()["policy"]
+
+    assert second_policy == first_policy
+
+
+def test_api_policy_strict_json_compliance(isolate_model_path: Path):
+    """Verify policy decision response serializes without NaN, Infinity, or unhandled types."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res = client.post("/api/batches/1/predict")
+    assert res.status_code == 200
+
+    raw_text = res.text
+    assert "NaN" not in raw_text
+    assert "Infinity" not in raw_text
+
+    data = json.loads(raw_text)
+    policy = data["policy"]
+    assert isinstance(policy["signals"]["drifted_features"], list)
+    assert isinstance(policy["signals"]["moderate_features"], list)
+
+
+def test_api_policy_threshold_override_on_processed_batch_without_rescoring(isolate_model_path: Path):
+    """Verify default evaluation followed by higher decay threshold re-evaluates policy without re-scoring.
+
+    Asserts that score_batch, FeatureDriftDetector.evaluate_batch, and evaluate_batch_performance
+    are not rerun when only policy thresholds change.
+    """
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # 1. Initial default evaluation on Batch 1
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    p1 = res1.json()["policy"]
+    assert p1["action"] == "APPROVE_RETRAINING"
+    assert p1["rule_key"] == "SILENT_CONCEPT_DRIFT"
+    assert p1["config"]["decay_threshold"] == 0.15
+
+    # 2. Patch model scoring, drift detection, and performance evaluation to assert they are NOT called
+    from unittest.mock import patch
+    with patch("src.api.main.score_batch") as mock_score, \
+         patch("src.api.main.FeatureDriftDetector.evaluate_batch") as mock_drift, \
+         patch("src.api.main.evaluate_batch_performance") as mock_perf:
+
+        # Override decay_threshold to 0.30 on the already-processed batch
+        res2 = client.post("/api/batches/1/predict?decay_threshold=0.30")
+        assert res2.status_code == 200
+        data2 = res2.json()
+        assert data2["already_processed"] is True
+
+        p2 = data2["policy"]
+        assert p2["action"] == "SKIP"
+        assert p2["rule_key"] == "SYSTEM_HEALTHY"
+        assert p2["config"]["decay_threshold"] == 0.30
+        assert "delta_F1=0.1930 < 0.3000" in p2["reason"]
+
+        assert data2["performance"]["decay_threshold"] == 0.30
+        assert data2["performance"]["performance_status"] == "healthy"
+
+        mock_score.assert_not_called()
+        mock_drift.assert_not_called()
+        mock_perf.assert_not_called()
+
+
+def test_api_policy_drift_threshold_override_on_processed_batch(isolate_model_path: Path):
+    """Verify repeated evaluation with drift threshold overrides updates policy to reflect effective thresholds."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Batch 1 max_psi is 0.0207. Under default drift_psi=0.25, drift is False.
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    assert res1.json()["policy"]["signals"]["is_drift_detected"] is False
+
+    # Lower drift threshold so 0.0207 >= 0.0100 detects material drift
+    from unittest.mock import patch
+    with patch("src.api.main.score_batch") as mock_score:
+        res2 = client.post("/api/batches/1/predict?drift_psi_threshold=0.01&stable_psi_threshold=0.005")
+        assert res2.status_code == 200
+        p2 = res2.json()["policy"]
+        assert p2["signals"]["is_drift_detected"] is True
+        assert p2["rule_key"] == "PERFORMANCE_DEGRADATION"
+        assert p2["config"]["drift_psi_threshold"] == 0.01
+        assert p2["config"]["stable_psi_threshold"] == 0.005
+        assert "discount" in p2["signals"]["drifted_features"]
+        mock_score.assert_not_called()
+
+
+def test_api_policy_invalid_thresholds_rejected_on_processed_batch(isolate_model_path: Path):
+    """Verify invalid thresholds on an already-processed batch still return HTTP 400."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Initial valid evaluation
+    res_init = client.post("/api/batches/1/predict")
+    assert res_init.status_code == 200
+
+    # Invalid requests on the already processed batch
+    res_neg = client.post("/api/batches/1/predict?decay_threshold=-0.1")
+    assert res_neg.status_code == 400
+    assert "decay_threshold must be a non-negative" in res_neg.json()["detail"]
+
+    res_inv = client.post("/api/batches/1/predict?drift_psi_threshold=0.05&stable_psi_threshold=0.10")
+    assert res_inv.status_code == 400
+    assert "must strictly exceed" in res_inv.json()["detail"]
+
+
+def test_api_performance_and_policy_agree_on_decay_threshold(isolate_model_path: Path):
+    """Verify performance telemetry and policy decision agree on effective decay threshold."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Initial evaluation with custom threshold 0.20
+    res = client.post("/api/batches/1/predict?decay_threshold=0.20")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["performance"]["decay_threshold"] == 0.20
+    assert data["policy"]["config"]["decay_threshold"] == 0.20
+    assert data["policy"]["applied_config"]["decay_threshold"] == 0.20
+
+    # Reset and test default threshold 0.15
+    client.post("/api/batches/reset")
+    res_default = client.post("/api/batches/1/predict")
+    assert res_default.status_code == 200
+    data_def = res_default.json()
+    assert data_def["performance"]["decay_threshold"] == 0.15
+    assert data_def["policy"]["config"]["decay_threshold"] == 0.15
+
+
+def test_api_structured_policy_config_response_fields(isolate_model_path: Path):
+    """Verify policy response includes structured config and applied_config matching effective thresholds."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res = client.post("/api/batches/1/predict?decay_threshold=0.18&drift_psi_threshold=0.22&stable_psi_threshold=0.08")
+    assert res.status_code == 200
+    policy = res.json()["policy"]
+
+    assert "config" in policy
+    assert "applied_config" in policy
+    expected_cfg = {
+        "decay_threshold": 0.18,
+        "stable_psi_threshold": 0.08,
+        "drift_psi_threshold": 0.22,
+    }
+    assert policy["config"] == expected_cfg
+    assert policy["applied_config"] == expected_cfg
+
+    # Check GET /api/batches/summary also exposes config
+    summary = client.get("/api/batches/summary").json()
+    b1_pol = summary["batches"][0]["policy"]
+    assert b1_pol["config"] == expected_cfg
+
+
+def test_api_requests_with_no_overrides_retain_default_and_idempotency(isolate_model_path: Path):
+    """Verify requests with no overrides retain default thresholds and existing idempotency."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    data1 = res1.json()
+    assert data1["already_processed"] is False
+    assert data1["policy"]["config"]["decay_threshold"] == 0.15
+    assert data1["policy"]["config"]["drift_psi_threshold"] == 0.25
+    assert data1["policy"]["config"]["stable_psi_threshold"] == 0.10
+
+    # Repeat with no overrides
+    res2 = client.post("/api/batches/1/predict")
+    assert res2.status_code == 200
+    data2 = res2.json()
+    assert data2["already_processed"] is True
+    assert data2["policy"] == data1["policy"]
+
+
+def test_api_reset_and_chronological_ordering_with_policy_config(isolate_model_path: Path):
+    """Verify reset, chronological ordering, and cache semantics remain correct with policy config."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Chronological violation: Batch 2 cannot run before Batch 1
+    res_b2_early = client.post("/api/batches/2/predict")
+    assert res_b2_early.status_code == 400
+    assert "Chronological order violation" in res_b2_early.json()["detail"]
+
+    # Process Batch 1 then Batch 2
+    res_b1 = client.post("/api/batches/1/predict?decay_threshold=0.18")
+    assert res_b1.status_code == 200
+
+    res_b2 = client.post("/api/batches/2/predict?decay_threshold=0.22")
+    assert res_b2.status_code == 200
+
+    sum_res = client.get("/api/batches/summary").json()
+    assert sum_res["processed_count"] == 2
+    assert sum_res["batches"][0]["policy"]["config"]["decay_threshold"] == 0.18
+    assert sum_res["batches"][1]["policy"]["config"]["decay_threshold"] == 0.22
+
+    # Reset clears all
+    client.post("/api/batches/reset")
+    sum_reset = client.get("/api/batches/summary").json()
+    assert sum_reset["processed_count"] == 0
+    assert sum_reset["next_batch_id"] == 1
+    assert sum_reset["batches"][0]["policy"] is None
+    assert sum_reset["batches"][1]["policy"] is None
+
+
+def test_api_threshold_override_telemetry_consistency_015_then_030(isolate_model_path: Path):
+    """Verify performance telemetry and policy decision consistently align when overridden from 0.15 to 0.30 on the same batch.
+
+    Asserts:
+    1. Initial evaluation at 0.15: performance.decay_threshold=0.15, status=degraded, policy.config=0.15, action=APPROVE_RETRAINING.
+    2. Override at 0.30: performance.decay_threshold=0.30, status=healthy, policy.config=0.30, action=SKIP.
+    3. Neither inference nor monitoring is rerun.
+    4. Performance fields, policy decision, and config metadata cannot contradict one another.
+    """
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Step 1: Initial evaluation at default decay_threshold = 0.15
+    res_015 = client.post("/api/batches/1/predict")
+    assert res_015.status_code == 200
+    data_015 = res_015.json()
+
+    perf_015 = data_015["performance"]
+    pol_015 = data_015["policy"]
+
+    assert perf_015["decay_threshold"] == 0.15
+    assert perf_015["performance_status"] == "degraded"
+    assert "exceeds threshold (0.15)" in perf_015["message"]
+
+    assert pol_015["config"]["decay_threshold"] == 0.15
+    assert pol_015["applied_config"]["decay_threshold"] == 0.15
+    assert pol_015["signals"]["is_performance_degraded"] is True
+    assert pol_015["action"] == "APPROVE_RETRAINING"
+    assert pol_015["rule_key"] == "SILENT_CONCEPT_DRIFT"
+
+    # Step 2: Override on same processed batch to decay_threshold = 0.30
+    from unittest.mock import patch
+    with patch("src.api.main.score_batch") as mock_score, \
+         patch("src.api.main.FeatureDriftDetector.evaluate_batch") as mock_drift, \
+         patch("src.api.main.evaluate_batch_performance") as mock_perf:
+
+        res_030 = client.post("/api/batches/1/predict?decay_threshold=0.30")
+        assert res_030.status_code == 200
+        data_030 = res_030.json()
+
+        assert data_030["already_processed"] is True
+
+        perf_030 = data_030["performance"]
+        pol_030 = data_030["policy"]
+
+        # Performance telemetry updated to 0.30 without re-scoring
+        assert perf_030["decay_threshold"] == 0.30
+        assert perf_030["performance_status"] == "healthy"
+        assert "within threshold (0.3" in perf_030["message"]
+
+        # Policy decision updated to 0.30
+        assert pol_030["config"]["decay_threshold"] == 0.30
+        assert pol_030["applied_config"]["decay_threshold"] == 0.30
+        assert pol_030["signals"]["is_performance_degraded"] is False
+        assert pol_030["action"] == "SKIP"
+        assert pol_030["rule_key"] == "SYSTEM_HEALTHY"
+
+        # No inference or monitoring rerun
+        mock_score.assert_not_called()
+        mock_drift.assert_not_called()
+        mock_perf.assert_not_called()
+
+        # Step 3: Verify summary endpoint reflects the updated performance and policy state
+        summary = client.get("/api/batches/summary").json()
+        b1_sum = summary["batches"][0]
+        assert b1_sum["performance"]["decay_threshold"] == 0.30
+        assert b1_sum["performance"]["performance_status"] == "healthy"
+        assert b1_sum["policy"]["config"]["decay_threshold"] == 0.30
+        assert b1_sum["policy"]["action"] == "SKIP"

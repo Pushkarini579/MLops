@@ -171,6 +171,78 @@ function getPerformanceStatusConfig(status) {
 }
 
 /**
+ * Resolves visual styling configuration for backend retraining policy action enums.
+ * Actions: 'SKIP' | 'WAIT' | 'APPROVE_RETRAINING'
+ */
+function getPolicyActionConfig(action) {
+  switch (action) {
+    case 'SKIP':
+      return {
+        label: 'Retraining Skipped',
+        shortLabel: 'SKIP',
+        actionBadge: 'SKIP',
+        bg: 'bg-[#E6F8F0]',
+        text: 'text-[#20B981]',
+        border: 'border-[#20B981]/30',
+        badgeBg: 'bg-[#20B981]',
+        icon: ShieldCheck,
+        variant: 'green',
+        tagline: 'Model Healthy / Virtual Drift',
+      };
+    case 'WAIT':
+      return {
+        label: 'Retraining Deferred',
+        shortLabel: 'WAIT',
+        actionBadge: 'WAIT',
+        bg: 'bg-[#FEF4E6]',
+        text: 'text-[#D97706]',
+        border: 'border-[#F59E0B]/30',
+        badgeBg: 'bg-[#F59E0B]',
+        icon: Clock,
+        variant: 'orange',
+        tagline: 'Observation Watchlist / Awaiting Evidence',
+      };
+    case 'APPROVE_RETRAINING':
+      return {
+        label: 'Retraining Approved',
+        shortLabel: 'APPROVE RETRAINING',
+        actionBadge: 'APPROVE RETRAINING',
+        bg: 'bg-[#FDECEE]',
+        text: 'text-[#F16B7A]',
+        border: 'border-[#F16B7A]/30',
+        badgeBg: 'bg-[#F16B7A]',
+        icon: AlertTriangle,
+        variant: 'coral',
+        tagline: 'Degradation Confirmed',
+      };
+    default:
+      return {
+        label: action || 'Pending Evaluation',
+        shortLabel: action || 'Pending',
+        actionBadge: action || 'PENDING',
+        bg: 'bg-[#EEF3F8]',
+        text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]',
+        badgeBg: 'bg-[#7A8B9E]',
+        icon: Info,
+        variant: 'default',
+        tagline: 'Decision Awaiting Evaluation',
+      };
+  }
+}
+
+/**
+ * Formats backend policy rule keys into human-readable capitalized strings.
+ */
+function formatRuleKey(ruleKey) {
+  if (!ruleKey) return '—';
+  return ruleKey
+    .split('_')
+    .map((word) => word.charAt(0) + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+/**
  * Formats numeric PSI values safely.
  */
 function formatPsiValue(psi) {
@@ -273,11 +345,14 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
               : 'Awaiting Labels'
           }`
         : '';
+      const policySummary = response.policy
+        ? ` • Policy: ${response.policy.action} (${formatRuleKey(response.policy.rule_key)})`
+        : '';
 
       setActionMessage(
         response.already_processed
-          ? `Batch ${batchToProcess} was already evaluated. Retrieved cached prediction, drift, and performance telemetry.`
-          : `Batch ${batchToProcess} evaluated successfully (${response.result.start_date} to ${response.result.end_date})${driftSummary}${perfSummary}.`
+          ? `Batch ${batchToProcess} was already evaluated. Retrieved cached prediction, drift, performance, and policy telemetry.`
+          : `Batch ${batchToProcess} evaluated successfully (${response.result.start_date} to ${response.result.end_date})${driftSummary}${perfSummary}${policySummary}.`
       );
       // Refresh summary to reflect updated state
       const updatedSummary = await getBatchesSummary();
@@ -587,6 +662,21 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                               );
                             })()
                           )}
+                          {batch.policy && (
+                            (() => {
+                              const policyCfg = getPolicyActionConfig(batch.policy.action);
+                              const PolicyIcon = policyCfg.icon;
+                              return (
+                                <span
+                                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold border ${policyCfg.bg} ${policyCfg.text} ${policyCfg.border}`}
+                                  title={batch.policy.reason}
+                                >
+                                  <PolicyIcon className="h-3 w-3" />
+                                  <span>Policy: {policyCfg.actionBadge}</span>
+                                </span>
+                              );
+                            })()
+                          )}
                           <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F8F0] px-3 py-1 text-[11px] font-bold text-[#20B981] border border-[#20B981]/30">
                             <CheckCircle2 className="h-3.5 w-3.5" /> Evaluated
                           </span>
@@ -883,6 +973,177 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                             or conversely show feature distribution shifts without accuracy loss (virtual drift). Neither signal alone establishes the cause of another.
                           </p>
                         </div>
+                      </div>
+
+                      {/* Retraining Policy Gate Decision Panel (Iteration 5 - Stage 5D) */}
+                      <div className="neu-card-subtle rounded-2xl p-5 border border-[#E2EAF4] space-y-4">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-[#E2EAF4]">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#E8F1FC] text-[#2878E5]">
+                              <ShieldCheck className="h-4 w-4" />
+                            </div>
+                            <div>
+                              <h4 className="text-xs font-bold text-[#14213D] uppercase tracking-wider">
+                                Retraining Policy Gate Decision
+                              </h4>
+                              <p className="text-[11px] text-[#7A8B9E]">
+                                Automated decision engine evaluating distribution drift against supervised performance decay
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Policy Action Badge */}
+                          {batch.policy ? (
+                            (() => {
+                              const pCfg = getPolicyActionConfig(batch.policy.action);
+                              const PIcon = pCfg.icon;
+                              return (
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-bold border ${pCfg.bg} ${pCfg.text} ${pCfg.border}`}
+                                  >
+                                    <PIcon className="h-3.5 w-3.5" />
+                                    <span>Action: {pCfg.actionBadge}</span>
+                                  </span>
+                                  <span className="rounded-full bg-[#EEF3F8] px-2.5 py-0.5 text-[10px] font-semibold text-[#526581]">
+                                    {formatRuleKey(batch.policy.rule_key)}
+                                  </span>
+                                </div>
+                              );
+                            })()
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#EEF3F8] px-3 py-1 text-[11px] font-semibold text-[#7A8B9E]">
+                              <Clock className="h-3 w-3" /> Policy Pending
+                            </span>
+                          )}
+                        </div>
+
+                        {batch.policy ? (
+                          <div className="space-y-3.5">
+                            {/* Audit Justification Banner */}
+                            {(() => {
+                              const pCfg = getPolicyActionConfig(batch.policy.action);
+                              return (
+                                <div className={`rounded-xl p-4 border ${pCfg.bg} ${pCfg.border} space-y-1.5`}>
+                                  <div className="flex items-center justify-between">
+                                    <span className={`text-[11px] font-bold uppercase tracking-wider ${pCfg.text}`}>
+                                      Audit Rule Justification • {batch.policy.rule_key}
+                                    </span>
+                                    <span className={`text-[10px] font-semibold ${pCfg.text}`}>
+                                      {pCfg.tagline}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-[#14213D] font-medium leading-relaxed">
+                                    {batch.policy.reason}
+                                  </p>
+                                </div>
+                              );
+                            })()}
+
+                            {/* Evaluated Signal Summary Grid */}
+                            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 text-xs">
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Performance Status</span>
+                                <span
+                                  className={`font-bold tabular-nums text-sm ${
+                                    batch.policy.signals?.is_performance_degraded
+                                      ? 'text-[#F16B7A]'
+                                      : 'text-[#20B981]'
+                                  }`}
+                                >
+                                  {batch.policy.signals?.is_performance_degraded ? 'Degraded' : 'Healthy'}
+                                </span>
+                                <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                  {batch.policy.signals?.delta_f1 !== null && batch.policy.signals?.delta_f1 !== undefined
+                                    ? `ΔF1: ${formatDeltaF1(batch.policy.signals.delta_f1)}`
+                                    : 'ΔF1 Unavailable'}
+                                </span>
+                              </div>
+
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Feature Drift State</span>
+                                <span
+                                  className={`font-bold tabular-nums text-sm ${
+                                    batch.policy.signals?.is_drift_detected
+                                      ? 'text-[#F16B7A]'
+                                      : batch.policy.signals?.is_moderate_drift
+                                      ? 'text-[#D97706]'
+                                      : 'text-[#20B981]'
+                                  }`}
+                                >
+                                  {batch.policy.signals?.is_drift_detected
+                                    ? 'Drift Detected'
+                                    : batch.policy.signals?.is_moderate_drift
+                                    ? 'Moderate Shift'
+                                    : 'Distribution Stable'}
+                                </span>
+                                <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                  Max PSI: {formatPsiValue(batch.policy.signals?.max_monitored_psi)}
+                                </span>
+                              </div>
+
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Labels Evidence</span>
+                                <span
+                                  className={`font-bold tabular-nums text-sm ${
+                                    batch.policy.signals?.labels_available
+                                      ? 'text-[#20B981]'
+                                      : 'text-[#D97706]'
+                                  }`}
+                                >
+                                  {batch.policy.signals?.labels_available ? 'Observed' : 'Delayed / Missing'}
+                                </span>
+                                <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                  {batch.policy.signals?.labels_available
+                                    ? 'Supervised F1 Active'
+                                    : 'Deferred Verification'}
+                                </span>
+                              </div>
+
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Materially Drifted</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {batch.policy.signals?.drifted_features?.length > 0
+                                    ? batch.policy.signals.drifted_features.join(', ')
+                                    : 'None (0 features)'}
+                                </span>
+                                <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                  {batch.policy?.config?.drift_psi_threshold !== undefined
+                                    ? `PSI ≥ ${batch.policy.config.drift_psi_threshold.toFixed(2)} threshold`
+                                    : 'PSI ≥ 0.25 threshold'}
+                                </span>
+                              </div>
+
+                              <div className="neu-inset rounded-xl p-3">
+                                <span className="text-[#7A8B9E] block text-[11px]">Watchlist Features</span>
+                                <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                  {batch.policy.signals?.moderate_features?.length > 0
+                                    ? batch.policy.signals.moderate_features.join(', ')
+                                    : 'None (0 features)'}
+                                </span>
+                                <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                  {batch.policy?.config?.stable_psi_threshold !== undefined && batch.policy?.config?.drift_psi_threshold !== undefined
+                                    ? `${batch.policy.config.stable_psi_threshold.toFixed(2)} ≤ PSI < ${batch.policy.config.drift_psi_threshold.toFixed(2)} range`
+                                    : '0.10 ≤ PSI < 0.25 range'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Governance Disclaimer Note */}
+                            <div className="rounded-xl bg-[#F0F5FA] p-3 text-[11px] border border-[#DCE6F2] flex items-start gap-2">
+                              <Info className="h-3.5 w-3.5 text-[#2878E5] shrink-0 mt-0.5" />
+                              <p className="text-[#526581] leading-relaxed">
+                                <strong className="text-[#14213D]">Policy Recommendation Only:</strong> The policy gate emits an auditable recommendation based on runtime telemetry.
+                                Approval does not immediately trigger candidate model training, and skipping does not claim realized compute savings until downstream automated execution pipelines are engaged.
+                              </p>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="rounded-xl bg-[#F8FAFC] p-4 text-xs text-[#7A8B9E] border border-[#DFE7F1] flex items-center gap-2">
+                            <Info className="h-4 w-4 text-[#7A8B9E] shrink-0" />
+                            <span>Policy gate decision will be evaluated upon batch processing.</span>
+                          </div>
+                        )}
                       </div>
 
                       {/* Supervised Performance & Degradation Tracking Panel */}

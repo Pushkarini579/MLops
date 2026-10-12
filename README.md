@@ -2,7 +2,7 @@
 
 SmartRetrain is a production-grade machine learning platform for monitoring data quality, temporal batch evaluation, feature distribution shift (covariate drift), and supervised model performance decay in high-volume retail supply-chain demand and stockout prediction models.
 
-Current Milestone: **Iteration 4 — Multi-Signal Monitoring: Kolmogorov–Smirnov (KS) Testing & Supervised Performance Tracking** (Dual-Track Covariate Drift, Continuous CDF Distance, and $F_1$ Degradation Architecture).
+Current Milestone: **Iteration 5 — Basic Retraining Policy Gate & Isolated Candidate Training** (Deterministic Multi-Signal Decision Matrix, Safe Candidate Training, and Telemetry Dashboard Integration).
 
 ---
 
@@ -16,27 +16,29 @@ miniproj/
 │   └── raw/
 │       └── sample_freshretail_50k.csv      # Committed 50k retail development dataset (49,950 rows)
 ├── models_store/
-│   └── model_v1.joblib                     # Persisted champion baseline model artifact (RandomForest)
+│   ├── model_v1.joblib                     # Persisted champion baseline model artifact (RandomForest)
+│   └── model_candidate.joblib              # Isolated candidate model artifact (when candidate training runs)
 ├── src/
 │   ├── data_engine/
 │   │   ├── validator.py                    # Schema, type, and domain contract validator
 │   │   ├── temporal.py                     # Chronological ordering & leakage verification
 │   │   └── batch_generator.py              # Chronological partitioning into reference & evaluation batches
 │   ├── model_engine/
-│   │   ├── trainer.py                      # Chronological baseline trainer, evaluation, & profiler
+│   │   ├── trainer.py                      # Chronological baseline & candidate trainer, atomic persistence, & profiler
 │   │   └── evaluator.py                    # Batch scoring, supervised metrics, & runtime profiling
 │   ├── monitoring/
 │   │   ├── __init__.py                     # Monitoring module exports (PSI, KS, Performance)
 │   │   ├── drift_detector.py               # Population Stability Index (PSI) & Kolmogorov–Smirnov (KS) detector
 │   │   └── performance.py                  # Supervised performance monitoring & signed F1 degradation engine
 │   ├── cost_engine/
-│   │   └── profiler.py                     # Wall-clock runtime and RSS peak RAM profiler
+│   │   ├── profiler.py                     # Wall-clock runtime and RSS peak RAM profiler
+│   │   └── policy_gate.py                  # Deterministic policy gate evaluating APPROVE_RETRAINING, SKIP, & WAIT
 │   └── api/
-│       └── main.py                         # FastAPI REST endpoints with atomic cache orchestration
+│       └── main.py                         # FastAPI REST endpoints with atomic cache orchestration & policy evaluation
 ├── frontend/                               # React 19 + Vite dashboard
 │   ├── src/
 │   │   ├── pages/
-│   │   │   ├── BatchSimulation.jsx         # Multi-signal simulation, PSI/KS table, & performance view
+│   │   │   ├── BatchSimulation.jsx         # Multi-signal simulation, PSI/KS table, performance, & policy decision panel
 │   │   │   ├── DatasetValidation.jsx       # Schema and data contract validation interface
 │   │   │   ├── ModelTraining.jsx           # Baseline training and profiling interface
 │   │   │   └── Overview.jsx                # High-level system overview
@@ -44,20 +46,25 @@ miniproj/
 │   │   └── services/
 │   │       └── api.js                      # REST API client
 │   └── package.json
-├── tests/                                  # Complete automated test suite (201 tests, 100% passing)
-│   ├── test_api.py                         # FastAPI endpoints, KS/performance, and atomic cache tests (23 tests)
-│   ├── test_batch_generator.py             # Chronological slicing & date boundary tests (14 tests)
-│   ├── test_drift_detector.py              # PSI & KS mathematical & architectural unit tests (52 tests)
-│   ├── test_performance.py                 # Supervised metrics & F1 degradation engine tests (28 tests)
-│   ├── test_evaluator.py                   # Model scoring & batch evaluation tests (5 tests)
-│   ├── test_profiler.py                    # Runtime & memory profiler tests (8 tests)
-│   ├── test_temporal.py                    # Temporal ordering & leakage tests (15 tests)
-│   ├── test_trainer.py                     # Baseline model training & split tests (26 tests)
-│   └── test_validator.py                   # Data validation & schema integrity tests (30 tests)
-├── experiments.ipynb                       # Grounded empirical drift & performance experiments notebook
+├── tests/                                  # Automated test suite (263 test cases passed in latest reported pytest run)
+│   ├── test_api.py                         # FastAPI endpoints, overrides, cache re-eval, & policy (38 test functions)
+│   ├── test_app.py                         # Minimal Streamlit MVP prototype tests (4 test functions)
+│   ├── test_batch_generator.py             # Chronological slicing & date boundary tests (9 test functions)
+│   ├── test_drift_detector.py              # PSI & KS mathematical & architectural tests (54 test functions)
+│   ├── test_evaluator.py                   # Model scoring & batch evaluation tests (6 test functions)
+│   ├── test_performance.py                 # Supervised metrics & F1 degradation engine tests (18 test functions)
+│   ├── test_policy_gate.py                 # Retraining policy gate, watchlist, & validation (39 test functions)
+│   ├── test_profiler.py                    # Runtime & memory profiler tests (8 test functions)
+│   ├── test_temporal.py                    # Temporal ordering & leakage tests (12 test functions)
+│   ├── test_trainer.py                     # Baseline & isolated candidate model training (27 test functions)
+│   └── test_validator.py                   # Data validation & schema integrity tests (17 test functions)
+├── experiments.ipynb                       # Grounded empirical drift & performance experiments notebook (22 cells)
 ├── requirements.txt                        # Python dependencies
 └── WORK_BREAKDOWN_AND_EXPERIMENT_GUIDE.md  # Engineering specification and milestones
 ```
+
+> [!NOTE]
+> **Test Inventory Accounting:** The repository defines **232 static test functions** (`def test_*`) across 11 test modules. When executed via `pytest`, parametrization expands these definitions into **263 distinct test cases**, all of which passed in the latest reported full test run (`263 passed`). Static function counts are provided above to reflect the physical codebase accurately without confusing test definitions with parametrized execution cases. Tests were not rerun during this documentation-only review.
 
 ---
 
@@ -153,7 +160,55 @@ This finding demonstrates that covariate stability ($P(X)$ invariant) does not g
 
 ---
 
-## 5. Setup, Execution, and Verification Commands
+## 5. Retraining Policy Gate & Isolated Candidate Training (Iteration 5)
+
+SmartRetrain implements an auditable, deterministic retraining policy gate (`src/cost_engine/policy_gate.py`) that unifies multi-signal drift detection and supervised performance tracking into principled operational decisions.
+
+### A. Tri-State Policy Actions
+The policy gate emits exactly one of three actions accompanied by a machine-readable reason code and an audit justification:
+
+1. **`APPROVE_RETRAINING`**: Retraining is justified based on empirical performance degradation.
+2. **`SKIP`**: No retraining is warranted (the system is performing stably, or detected shifts are benign virtual drift). Saves unnecessary cloud compute.
+3. **`WAIT`**: Action is deferred (moderate drift requires closer monitoring, ground-truth labels are pending, or monitoring metrics are insufficient).
+
+### B. Decision Precedence & Matrix Rules
+The gate evaluates monitoring signals according to a strict priority hierarchy:
+
+| Priority | Operational Scenario | Conditions | Policy Action | Reason Code | Governance Rationale |
+| :---: | :--- | :--- | :---: | :--- | :--- |
+| **1** | **Confirmed Performance Degradation** | $\Delta F_1 \ge \theta_{\text{decay}}$ and $\text{PSI} \ge \theta_{\text{drift}}$ | `APPROVE_RETRAINING` | `PERFORMANCE_DEGRADATION` | Retraining warranted due to confirmed drop in predictive accuracy alongside significant covariate drift. |
+| **1** | **Silent Concept Drift** | $\Delta F_1 \ge \theta_{\text{decay}}$ and $\text{PSI} < \theta_{\text{drift}}$ | `APPROVE_RETRAINING` | `SILENT_CONCEPT_DRIFT` | **Degradation overrides feature stability.** Target distribution $P(Y\|X)$ shifted even though monitored input features $P(X)$ remained stable. |
+| **2** | **Virtual Drift (Benign Shift)** | $\Delta F_1 < \theta_{\text{decay}}$ and $\text{PSI} \ge \theta_{\text{drift}}$ | `SKIP` | `VIRTUAL_DRIFT` | Significant feature shift detected, but ground-truth labels prove accuracy remains intact. Compute saved by avoiding unnecessary retraining. |
+| **3** | **System Healthy** | $\Delta F_1 < \theta_{\text{decay}}$ and $\text{PSI} < \theta_{\text{stable}}$ | `SKIP` | `SYSTEM_HEALTHY` | Both feature distributions and model predictive performance remain well within calibrated bounds. |
+| **4** | **Moderate Drift Watchlist** | $\Delta F_1 < \theta_{\text{decay}}$ and $\theta_{\text{stable}} \le \text{PSI} < \theta_{\text{drift}}$ | `WAIT` | `MODERATE_DRIFT_WATCHLIST` | Developing distribution shift observed while accuracy remains acceptable. Flagged for heightened monitoring. |
+| **5** | **Unlabeled Batch (Labels Pending)** | $y_{\text{true}} = \text{None}$ / unobserved | `WAIT` | `UNLABELED_DRIFT` / `UNLABELED_MODERATE_DRIFT` / `UNLABELED_STABLE` | Ground-truth labels unavailable. The system **never** assumes health without labels and **never** initiates speculative retraining. |
+| **6** | **Telemetry Invalid / Missing** | Non-finite or missing metrics | `WAIT` | `INSUFFICIENT_METRICS` | Defensive fallback when metrics cannot be computed safely. |
+
+### C. Configurable Thresholds & Cached Re-Evaluation
+The FastAPI endpoint `POST /api/batches/{batch_id}/predict` supports caller overrides via query parameters:
+- `decay_threshold` (default: `0.15`)
+- `drift_psi_threshold` (default: `0.25`)
+- `stable_psi_threshold` (default: `0.10`)
+
+**Cache-Aware Re-Evaluation Contract:**
+- When a batch has already been processed, requesting the batch with new valid thresholds re-evaluates `evaluate_retraining_policy()` and synchronizes threshold-dependent performance telemetry (`decay_threshold`, `decay_threshold_source`, `decay_status`) **without** re-running costly model inference or drift calculations.
+- Idempotency is preserved when no overrides are passed.
+- All threshold inputs are strictly validated before cache access; non-finite (`NaN`, `inf`) or negative values are rejected with HTTP 422.
+- The API response exposes both `policy.config` and `policy.applied_config` alongside performance telemetry to guarantee full provenance and eliminate telemetry contradictions.
+
+### D. Safe Isolated Candidate Training
+Model retraining is encapsulated in `src/model_engine/trainer.py::train_candidate_model()`:
+- **Champion Isolation:** Candidate models are saved to `models_store/model_candidate.joblib`. The production champion model (`models_store/model_v1.joblib`) is strictly protected against accidental overwrite via path collision assertion.
+- **Atomic Persistence:** Models are written through atomic staging (`.tmp.<pid>`) with automatic temporary file cleanup on both success and error.
+- **No Automated Promotion:** `APPROVE_RETRAINING` does **not** automatically promote or swap production models. Candidate-versus-champion quality gate evaluation (`quality_gate.py`) is scheduled for **Iteration 7**, while registry management and rollback recovery (`registry.py`) are scheduled for **Iteration 8**.
+
+### E. Governance & Operational Limitations
+- **Advisory Gate:** An `APPROVE_RETRAINING` decision is an advisory recommendation certifying that historical degradation justifies an attempt at retraining. It does **not** guarantee that retraining on newer data will restore model accuracy (e.g., if the feature space lacks explanatory variables for the new market conditions).
+- **Candidate Quality Gate Required:** A retrained candidate must undergo rigorous validation against the active champion before any promotion decision can be made.
+
+---
+
+## 6. Setup, Execution, and Verification Commands
 
 ### Environment Setup
 ```bash
@@ -172,12 +227,15 @@ cd ..
 ```
 
 ### Running Automated Test Suite
+> [!NOTE]
+> **Test Inventory & Execution Accounting:** The test suite defines **232 static test functions** across 11 test modules. Through pytest parametrization, these expand to **263 collected test cases**, all of which passed in the latest reported full test run (`263 passed in 48.56s`). Tests were not rerun during this documentation task.
+
 ```bash
-# Run complete test suite (201 tests, 100% passing)
+# Run complete test suite (263 collected test cases)
 python -m pytest -v
 
-# Run focused monitoring and API tests
-python -m pytest tests/test_drift_detector.py tests/test_performance.py tests/test_api.py -v
+# Run focused policy, monitoring, and API tests
+python -m pytest tests/test_policy_gate.py tests/test_trainer.py tests/test_api.py -v
 ```
 
 ### Running Backend API
@@ -189,8 +247,8 @@ Key Endpoints:
 - `GET  /api/health` — Service readiness check
 - `GET  /api/model/status` — Persisted champion model status on disk
 - `GET  /api/batches/summary` — Chronological partitions, baseline F1, and processed drift/performance telemetry
-- `POST /api/batches/{batch_id}/predict` — Scores batch, computes PSI & KS drift, and evaluates performance
-- `POST /api/batches/reset` — Atomically clears prediction, drift, and performance in-memory caches
+- `POST /api/batches/{batch_id}/predict` — Scores batch, computes PSI & KS drift, evaluates performance, and runs retraining policy gate (supports optional `decay_threshold`, `drift_psi_threshold`, `stable_psi_threshold` query parameters)
+- `POST /api/batches/reset` — Atomically clears prediction, drift, performance, and policy in-memory caches
 
 ### Running Frontend Dashboard
 ```bash
@@ -208,7 +266,7 @@ npm run build
 
 ---
 
-## 6. Current Implementation Status & Governance
+## 7. Current Implementation Status & Governance
 
 ### Completed Capabilities
 - [x] Strict chronological data validator and batch slicer with zero future-data leakage (`sample_freshretail_50k.csv`).
@@ -217,10 +275,13 @@ npm run build
 - [x] Continuous Kolmogorov–Smirnov (KS) two-sample test reporting statistic $D$ and asymptotic $p$-value.
 - [x] Supervised model performance monitoring engine tracking $F_1$, Precision, Recall, stockout rate, and signed $\Delta F_1$.
 - [x] Graceful degradation on unlabeled batches with strict JSON serialization (zero `NaN` or `Infinity`).
-- [x] Atomic FastAPI cache orchestration ensuring synchronized commits across inference, drift, and performance.
-- [x] Neumorphic React BatchSimulation dashboard with multi-signal telemetry matrix, performance panel, and collapsible feature tables.
-- [x] 201 passing automated tests covering unit, statistical, endpoint, and cache integrity.
+- [x] Deterministic tri-state retraining policy gate (`src/cost_engine/policy_gate.py`) evaluating `APPROVE_RETRAINING`, `SKIP`, and `WAIT` actions with structured audit logging.
+- [x] Safe isolated candidate model training (`src/model_engine/trainer.py::train_candidate_model`) with champion overwrite protection and atomic staging.
+- [x] Atomic FastAPI cache orchestration with query threshold overrides and cached policy re-evaluation without re-scoring.
+- [x] Neumorphic React BatchSimulation dashboard with multi-signal telemetry matrix, performance panel, collapsible feature tables, and retraining policy decision cards.
+- [x] Automated test suite verified: 263 collected test cases passed in latest reported full pytest execution (across 232 static test functions in 11 test modules).
 
 ### Current Limitations
-- **Retraining Orchestration:** Automated triggering of model retraining based on concurrent multi-signal thresholds is not yet active; this is reserved for Iteration 5.
+- **Candidate Quality Gate & Model Registry:** Automated candidate-versus-champion quality gate validation (`quality_gate.py`) is scheduled for **Iteration 7**, while the persistent model registry (`models_store/registry.json`) and instant rollback recovery (`registry.py`) are scheduled for **Iteration 8**, in accordance with `WORK_BREAKDOWN_AND_EXPERIMENT_GUIDE.md`.
+- **Advisory Retraining Guarantee:** Retraining policy approval certifies empirical justification under monitored signals, but cannot guarantee that training on recent data will restore predictive performance.
 - **Client-Side Visual Verification:** Automated checks cover linting and production bundle compilation; live visual inspection requires manual user browser testing.

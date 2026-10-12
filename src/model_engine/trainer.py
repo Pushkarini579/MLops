@@ -30,6 +30,8 @@ from src.data_engine.validator import (
 )
 
 DEFAULT_MODEL_PATH: str = "models_store/model_v1.joblib"
+DEFAULT_CHAMPION_MODEL_PATH: str = DEFAULT_MODEL_PATH
+DEFAULT_CANDIDATE_MODEL_PATH: str = "models_store/model_candidate.joblib"
 
 
 class ModelEngineError(Exception):
@@ -44,6 +46,11 @@ class DataSplitError(ModelEngineError, ValueError):
 
 class ModelTrainingError(ModelEngineError, RuntimeError):
     """Raised when model training encounters degenerate partitions or invalid classes."""
+    pass
+
+
+class CandidateTrainingError(ModelEngineError, ValueError):
+    """Raised when candidate training violates safety constraints or conflicts with champion."""
     pass
 
 
@@ -236,9 +243,9 @@ def load_trained_model(model_path: str | Path) -> Any:
     return model
 
 
-def train_baseline_model(
+def _fit_evaluate_and_persist(
     df: pd.DataFrame,
-    model_output_path: str | Path = DEFAULT_MODEL_PATH,
+    output_path_obj: Path,
     feature_columns: Optional[Sequence[str]] = None,
     target_column: str = DEFAULT_TARGET_COLUMN,
     date_column: str = DEFAULT_DATE_COLUMN,
@@ -247,39 +254,9 @@ def train_baseline_model(
     n_estimators: int = 100,
     n_jobs: Optional[int] = -1,
     validate_input: bool = True,
+    atomic_save: bool = False,
 ) -> TrainResult:
-    """Train, profile, evaluate, and serialize the baseline Random Forest classifier.
-
-    Orchestrates the complete Iteration 1 training workflow:
-    1. Validates input schema and domain integrity using validate_dataset().
-    2. Chronologically splits data with zero future-data leakage.
-    3. Verifies binary class distribution in training partition.
-    4. Profiles wall-clock runtime and peak RAM using profile_execution().
-    5. Evaluates supervised metrics (F1, Precision, Recall) on held-out validation split.
-    6. Serializes model to disk using joblib.
-    7. Returns structured TrainResult telemetry.
-
-    Args:
-        df: Input DataFrame adhering to FreshRetailNet data contract.
-        model_output_path: File system destination for serialized .joblib artifact.
-        feature_columns: Feature names to train on (defaults to DEFAULT_FEATURE_COLUMNS).
-        target_column: Target column name (defaults to 'is_stockout').
-        date_column: Date column name (defaults to 'dt').
-        val_ratio: Validation chronological split ratio (defaults to 0.33).
-        random_state: Seed for reproducible tree construction (defaults to 42).
-        n_estimators: Number of trees in the Random Forest (defaults to 100).
-        n_jobs: CPU parallelism for Random Forest (defaults to -1).
-        validate_input: Whether to execute validate_dataset() before training (default True).
-
-    Returns:
-        TrainResult dataclass with model, metrics, telemetry, and date split ranges.
-
-    Raises:
-        SchemaValidationError: If dataset columns or types fail contract validation.
-        DataQualityError: If dataset contains nulls, out-of-range values, or duplicate keys.
-        DataSplitError: If chronological splitting fails or generates empty partitions.
-        ModelTrainingError: If training set has fewer than 2 target classes.
-    """
+    """Internal orchestration helper for model fitting, profiling, evaluation, and serialization."""
     # 1. Enforce data contract before proceeding
     if validate_input:
         validate_dataset(df, target_col=target_column)
@@ -333,10 +310,22 @@ def train_baseline_model(
     metrics = evaluate_model(model, X_val, y_val, pos_label=1)
 
     # 8. Serialize trained model artifact
-    output_path_obj = Path(model_output_path)
     if output_path_obj.parent:
         os.makedirs(output_path_obj.parent, exist_ok=True)
-    joblib.dump(model, str(output_path_obj))
+
+    if atomic_save:
+        temp_path = output_path_obj.with_suffix(f"{output_path_obj.suffix}.tmp.{os.getpid()}")
+        try:
+            joblib.dump(model, str(temp_path))
+            temp_path.replace(output_path_obj)
+        finally:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+    else:
+        joblib.dump(model, str(output_path_obj))
 
     # 9. Assemble structured TrainResult
     train_class_counts = {int(k): int(v) for k, v in y_train.value_counts().items()}
@@ -358,4 +347,151 @@ def train_baseline_model(
         val_row_count=len(val_df),
         train_class_balance=train_class_counts,
         val_class_balance=val_class_counts,
+    )
+
+
+def train_baseline_model(
+    df: pd.DataFrame,
+    model_output_path: str | Path = DEFAULT_MODEL_PATH,
+    feature_columns: Optional[Sequence[str]] = None,
+    target_column: str = DEFAULT_TARGET_COLUMN,
+    date_column: str = DEFAULT_DATE_COLUMN,
+    val_ratio: float = 0.33,
+    random_state: int = 42,
+    n_estimators: int = 100,
+    n_jobs: Optional[int] = -1,
+    validate_input: bool = True,
+) -> TrainResult:
+    """Train, profile, evaluate, and serialize the baseline Random Forest classifier.
+
+    Orchestrates the complete Iteration 1 training workflow:
+    1. Validates input schema and domain integrity using validate_dataset().
+    2. Chronologically splits data with zero future-data leakage.
+    3. Verifies binary class distribution in training partition.
+    4. Profiles wall-clock runtime and peak RAM using profile_execution().
+    5. Evaluates supervised metrics (F1, Precision, Recall) on held-out validation split.
+    6. Serializes model to disk using joblib.
+    7. Returns structured TrainResult telemetry.
+
+    Args:
+        df: Input DataFrame adhering to FreshRetailNet data contract.
+        model_output_path: File system destination for serialized .joblib artifact.
+        feature_columns: Feature names to train on (defaults to DEFAULT_FEATURE_COLUMNS).
+        target_column: Target column name (defaults to 'is_stockout').
+        date_column: Date column name (defaults to 'dt').
+        val_ratio: Validation chronological split ratio (defaults to 0.33).
+        random_state: Seed for reproducible tree construction (defaults to 42).
+        n_estimators: Number of trees in the Random Forest (defaults to 100).
+        n_jobs: CPU parallelism for Random Forest (defaults to -1).
+        validate_input: Whether to execute validate_dataset() before training (default True).
+
+    Returns:
+        TrainResult dataclass with model, metrics, telemetry, and date split ranges.
+
+    Raises:
+        SchemaValidationError: If dataset columns or types fail contract validation.
+        DataQualityError: If dataset contains nulls, out-of-range values, or duplicate keys.
+        DataSplitError: If chronological splitting fails or generates empty partitions.
+        ModelTrainingError: If training set has fewer than 2 target classes.
+    """
+    return _fit_evaluate_and_persist(
+        df=df,
+        output_path_obj=Path(model_output_path),
+        feature_columns=feature_columns,
+        target_column=target_column,
+        date_column=date_column,
+        val_ratio=val_ratio,
+        random_state=random_state,
+        n_estimators=n_estimators,
+        n_jobs=n_jobs,
+        validate_input=validate_input,
+        atomic_save=False,
+    )
+
+
+def train_candidate_model(
+    df: pd.DataFrame,
+    model_output_path: str | Path = DEFAULT_CANDIDATE_MODEL_PATH,
+    champion_path: str | Path = DEFAULT_MODEL_PATH,
+    feature_columns: Optional[Sequence[str]] = None,
+    target_column: str = DEFAULT_TARGET_COLUMN,
+    date_column: str = DEFAULT_DATE_COLUMN,
+    val_ratio: float = 0.33,
+    random_state: int = 42,
+    n_estimators: int = 100,
+    n_jobs: Optional[int] = -1,
+    validate_input: bool = True,
+) -> TrainResult:
+    """Train, profile, evaluate, and serialize an isolated candidate model artifact.
+
+    Strictly protects the active production champion model:
+    - Never overwrites the champion model artifact (default: models_store/model_v1.joblib).
+    - Rejects any candidate output path that resolves to or shares the champion location.
+    - Uses atomic serialization to ensure failure never corrupts or replaces existing models.
+    - Does NOT automatically promote the candidate model to champion.
+
+    Args:
+        df: Input DataFrame containing chronological records (e.g. accumulated batches).
+        model_output_path: File system destination for candidate .joblib artifact.
+            Defaults to DEFAULT_CANDIDATE_MODEL_PATH ('models_store/model_candidate.joblib').
+        champion_path: Active champion model path to protect. Defaults to DEFAULT_MODEL_PATH.
+        feature_columns: Feature names to train on (defaults to DEFAULT_FEATURE_COLUMNS).
+        target_column: Target column name (defaults to 'is_stockout').
+        date_column: Date column name (defaults to 'dt').
+        val_ratio: Validation chronological split ratio (defaults to 0.33).
+        random_state: Seed for reproducible tree construction (defaults to 42).
+        n_estimators: Number of trees in the Random Forest (defaults to 100).
+        n_jobs: CPU parallelism for Random Forest (defaults to -1).
+        validate_input: Whether to execute validate_dataset() before training (default True).
+
+    Returns:
+        TrainResult dataclass containing fitted candidate estimator, metrics, and telemetry.
+
+    Raises:
+        CandidateTrainingError: If model_output_path resolves to or conflicts with champion_path.
+        SchemaValidationError: If dataset columns or types fail contract validation.
+        DataQualityError: If dataset contains nulls, out-of-range values, or duplicate keys.
+        DataSplitError: If chronological splitting fails or generates empty partitions.
+        ModelTrainingError: If training set has fewer than 2 target classes.
+    """
+    candidate_path_obj = Path(model_output_path)
+    champion_path_obj = Path(champion_path)
+
+    # 1. Enforce strict isolation from the champion artifact
+    try:
+        resolved_candidate = candidate_path_obj.resolve()
+        resolved_champion = champion_path_obj.resolve()
+        if resolved_candidate == resolved_champion:
+            raise CandidateTrainingError(
+                f"Candidate artifact path '{candidate_path_obj}' conflicts with champion path "
+                f"'{champion_path_obj}'. Candidate models must be serialized to an isolated path "
+                f"and cannot overwrite the active champion artifact."
+            )
+    except (OSError, RuntimeError) as e:
+        if str(candidate_path_obj).replace("\\", "/").rstrip("/") == str(champion_path_obj).replace("\\", "/").rstrip("/"):
+            raise CandidateTrainingError(
+                f"Candidate artifact path '{candidate_path_obj}' matches champion path. "
+                f"Candidate models cannot overwrite the active champion artifact."
+            ) from e
+
+    # Also reject if candidate filename is identical to champion filename in the same directory
+    if candidate_path_obj.name == champion_path_obj.name and candidate_path_obj.parent == champion_path_obj.parent:
+        raise CandidateTrainingError(
+            f"Candidate filename '{candidate_path_obj.name}' matches champion artifact in "
+            f"'{candidate_path_obj.parent}'. Candidate models must use a distinct filename."
+        )
+
+    # 2. Execute training, profiling, evaluation, and atomic serialization
+    return _fit_evaluate_and_persist(
+        df=df,
+        output_path_obj=candidate_path_obj,
+        feature_columns=feature_columns,
+        target_column=target_column,
+        date_column=date_column,
+        val_ratio=val_ratio,
+        random_state=random_state,
+        n_estimators=n_estimators,
+        n_jobs=n_jobs,
+        validate_input=validate_input,
+        atomic_save=True,
     )

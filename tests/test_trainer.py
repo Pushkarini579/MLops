@@ -1,4 +1,4 @@
-"""Unit and Integration Tests for Baseline Model Trainer (Step 5).
+"""Unit and Integration Tests for Baseline Model Trainer & Candidate Retraining (Step 5 / Stage 5B).
 
 Verifies:
 - Strict chronological splitting (ordering, date boundaries, row conservation).
@@ -10,8 +10,10 @@ Verifies:
 - TrainResult.to_dict() JSON-compatibility (strictly excluding model object).
 - Integration with validate_dataset() and profile_execution().
 - Integration test on committed FreshRetailNet development sample.
+- Safe candidate model training: isolated persistence, champion protection, and accumulation support (Stage 5B).
 """
 
+import hashlib
 import json
 from pathlib import Path
 import joblib
@@ -22,9 +24,13 @@ from sklearn.ensemble import RandomForestClassifier
 
 from src.data_engine.validator import DataQualityError, SchemaValidationError
 from src.model_engine.trainer import (
+    DEFAULT_CANDIDATE_MODEL_PATH,
+    DEFAULT_CHAMPION_MODEL_PATH,
     DEFAULT_DATE_COLUMN,
     DEFAULT_FEATURE_COLUMNS,
+    DEFAULT_MODEL_PATH,
     DEFAULT_TARGET_COLUMN,
+    CandidateTrainingError,
     DataSplitError,
     ModelEngineError,
     ModelTrainingError,
@@ -33,6 +39,7 @@ from src.model_engine.trainer import (
     load_trained_model,
     split_temporal_data,
     train_baseline_model,
+    train_candidate_model,
 )
 
 SAMPLE_CSV_PATH = Path("data/raw/sample_freshretail_50k.csv")
@@ -247,7 +254,6 @@ def test_train_result_to_dict_pure_json_compatibility(small_valid_df: pd.DataFra
     # Verify that json.dumps executes cleanly without TypeError
     json_bytes = json.dumps(d)
     assert isinstance(json_bytes, str)
-
     parsed = json.loads(json_bytes)
     assert parsed["model_path"] == str(output_model_path)
     assert "f1" in parsed["metrics"]
@@ -416,3 +422,209 @@ def test_integration_committed_sample_trains_successfully(tmp_path: Path):
     preds = loaded_model.predict(X_sample)
     assert len(preds) == 5
     assert set(preds).issubset({0, 1})
+
+
+# ==============================================================================
+# Candidate Model Training & Champion Protection Tests (Iteration 5 - Stage 5B)
+# ==============================================================================
+
+class TestCandidateModelTraining:
+    """Validate safe candidate training and strict champion model preservation."""
+
+    def test_candidate_training_success_and_reload(self, small_valid_df: pd.DataFrame, tmp_path: Path):
+        """Candidate model trains cleanly, serializes to distinct path, and supports inference."""
+        candidate_path = tmp_path / "candidate_model.joblib"
+        champion_path = tmp_path / "champion_model.joblib"
+
+        res = train_candidate_model(
+            df=small_valid_df,
+            model_output_path=candidate_path,
+            champion_path=champion_path,
+            val_ratio=0.5,
+            n_estimators=10,
+            n_jobs=1,
+            random_state=42,
+        )
+
+        assert isinstance(res, TrainResult)
+        assert candidate_path.is_file()
+        assert res.model_path == str(candidate_path)
+        assert res.metrics["f1"] >= 0.0
+        assert res.profile.duration_seconds > 0.0
+
+        # Reload and verify predictions
+        loaded = load_trained_model(candidate_path)
+        X_test = small_valid_df[DEFAULT_FEATURE_COLUMNS]
+        preds = loaded.predict(X_test)
+        assert len(preds) == len(small_valid_df)
+        assert set(preds).issubset({0, 1})
+
+    def test_candidate_saved_separately_from_champion(self, small_valid_df: pd.DataFrame, tmp_path: Path):
+        """Candidate artifact is distinct from champion artifact on disk."""
+        champion_path = tmp_path / "champion.joblib"
+        candidate_path = tmp_path / "candidate.joblib"
+
+        # Train baseline champion first
+        train_baseline_model(
+            df=small_valid_df,
+            model_output_path=champion_path,
+            val_ratio=0.5,
+            n_estimators=10,
+            n_jobs=1,
+            random_state=42,
+        )
+
+        # Train candidate
+        train_candidate_model(
+            df=small_valid_df,
+            model_output_path=candidate_path,
+            champion_path=champion_path,
+            val_ratio=0.5,
+            n_estimators=10,
+            n_jobs=1,
+            random_state=99,
+        )
+
+        assert champion_path.is_file()
+        assert candidate_path.is_file()
+        assert champion_path.resolve() != candidate_path.resolve()
+
+    def test_champion_sha256_strictly_unchanged_after_candidate_training(
+        self, small_valid_df: pd.DataFrame, tmp_path: Path
+    ):
+        """Champion model SHA-256 is strictly preserved before and after candidate training."""
+        champion_path = tmp_path / "model_v1.joblib"
+        candidate_path = tmp_path / "model_candidate.joblib"
+
+        # Train mock champion
+        train_baseline_model(
+            df=small_valid_df,
+            model_output_path=champion_path,
+            val_ratio=0.5,
+            n_estimators=10,
+            n_jobs=1,
+            random_state=42,
+        )
+
+        sha_before = hashlib.sha256(champion_path.read_bytes()).hexdigest()
+
+        # Train candidate model
+        train_candidate_model(
+            df=small_valid_df,
+            model_output_path=candidate_path,
+            champion_path=champion_path,
+            val_ratio=0.5,
+            n_estimators=10,
+            n_jobs=1,
+            random_state=77,
+        )
+
+        sha_after = hashlib.sha256(champion_path.read_bytes()).hexdigest()
+        assert sha_after == sha_before
+
+    def test_candidate_training_rejects_champion_path(self, small_valid_df: pd.DataFrame, tmp_path: Path):
+        """Attempting to direct candidate output to champion path raises CandidateTrainingError."""
+        champion_path = tmp_path / "model_v1.joblib"
+        champion_path.write_bytes(b"mock_champion_content")
+
+        with pytest.raises(CandidateTrainingError, match="conflicts with champion path"):
+            train_candidate_model(
+                df=small_valid_df,
+                model_output_path=champion_path,
+                champion_path=champion_path,
+                val_ratio=0.5,
+            )
+
+        # Champion content is still intact
+        assert champion_path.read_bytes() == b"mock_champion_content"
+
+    def test_candidate_training_rejects_relative_path_to_champion(
+        self, small_valid_df: pd.DataFrame, tmp_path: Path
+    ):
+        """Relative path resolution resolving to champion path is strictly caught."""
+        champion_path = tmp_path / "champion.joblib"
+        champion_path.write_bytes(b"active_champion_bytes")
+
+        # Subdirectory relative resolution: tmp_path / "sub" / ".." / "champion.joblib"
+        sub_dir = tmp_path / "sub"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        conflicting_rel_path = sub_dir / ".." / "champion.joblib"
+
+        with pytest.raises(CandidateTrainingError, match="conflicts with champion path"):
+            train_candidate_model(
+                df=small_valid_df,
+                model_output_path=conflicting_rel_path,
+                champion_path=champion_path,
+                val_ratio=0.5,
+            )
+
+        assert champion_path.read_bytes() == b"active_champion_bytes"
+
+    def test_training_failure_leaves_champion_intact(self, small_valid_df: pd.DataFrame, tmp_path: Path):
+        """Failed candidate training (e.g. data quality error) leaves champion untouched."""
+        champion_path = tmp_path / "model_v1.joblib"
+        champion_path.write_bytes(b"precious_champion_data")
+        sha_initial = hashlib.sha256(champion_path.read_bytes()).hexdigest()
+
+        corrupted_df = small_valid_df.copy()
+        corrupted_df.loc[0, "discount"] = 999.0  # Invalid domain value
+
+        with pytest.raises(DataQualityError):
+            train_candidate_model(
+                df=corrupted_df,
+                model_output_path=tmp_path / "candidate.joblib",
+                champion_path=champion_path,
+                val_ratio=0.5,
+            )
+
+        # Champion is completely unchanged
+        assert hashlib.sha256(champion_path.read_bytes()).hexdigest() == sha_initial
+        # Candidate file was never created
+        assert not (tmp_path / "candidate.joblib").exists()
+
+    def test_candidate_training_on_accumulated_data(self, small_valid_df: pd.DataFrame, tmp_path: Path):
+        """Candidate model trains successfully on accumulated chronological dataset."""
+        # Create an expanded 6-date panel
+        extra_dates = ["2024-04-05", "2024-04-06"]
+        extra_rows = []
+        for dt_str in extra_dates:
+            for s_id in [101, 102]:
+                for p_id in [201, 202]:
+                    extra_rows.append({
+                        "dt": dt_str,
+                        "store_id": s_id,
+                        "product_id": p_id,
+                        "city_id": 1,
+                        "management_group_id": 10,
+                        "first_category_id": 20,
+                        "second_category_id": 30,
+                        "third_category_id": 40,
+                        "discount": 0.85,
+                        "holiday_flag": 0,
+                        "activity_flag": 1,
+                        "is_stockout": (s_id + p_id) % 2,
+                    })
+        accumulated_df = pd.concat([small_valid_df, pd.DataFrame(extra_rows)], ignore_index=True)
+        assert len(accumulated_df["dt"].unique()) == 6
+
+        candidate_path = tmp_path / "candidate_accumulated.joblib"
+        res = train_candidate_model(
+            df=accumulated_df,
+            model_output_path=candidate_path,
+            champion_path=tmp_path / "non_conflicting_champ.joblib",
+            val_ratio=0.33,
+            n_estimators=10,
+            n_jobs=1,
+        )
+
+        assert candidate_path.is_file()
+        assert res.train_row_count == 16  # 4 dates out of 6
+        assert res.val_row_count == 8    # 2 dates out of 6
+        assert max(res.train_dates) < min(res.val_dates)
+
+    def test_default_candidate_path_distinct_from_champion(self):
+        """Default candidate path is explicitly distinct from champion path."""
+        assert DEFAULT_CANDIDATE_MODEL_PATH != DEFAULT_MODEL_PATH
+        assert DEFAULT_CANDIDATE_MODEL_PATH != DEFAULT_CHAMPION_MODEL_PATH
+        assert "candidate" in DEFAULT_CANDIDATE_MODEL_PATH
+        assert "v1" in DEFAULT_MODEL_PATH

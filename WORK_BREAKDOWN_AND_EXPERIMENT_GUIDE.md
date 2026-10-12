@@ -102,6 +102,10 @@ smart-retrain/
 └── README.md                     # Setup, architecture, experimental method & results
 ```
 
+> [!NOTE]
+> **Architectural Delivery Evolution (Streamlit Prototype vs. Decoupled Production Stack):**
+> Early design drafts and initial iteration planning in this guide referenced a monolithic Streamlit application (`app.py`) for rapid interactive prototyping (preserved in the repository alongside `tests/test_app.py` for historical continuity). During development, production application delivery evolved into a decoupled, production-grade architecture comprising a FastAPI REST service (`src/api/main.py`) with atomic telemetry cache orchestration and a modern React 19 + Vite dashboard (`frontend/`). All monitoring, batch simulation, and retraining policy capabilities are fully implemented, verified, and exposed via the production REST API and React interface.
+
 ---
 
 ## 4. The Notebook: Why, When & How to Use It (`experiments.ipynb`)
@@ -438,7 +442,7 @@ The project must report **real numbers from actual runs**. Do not fill reports w
 An iteration is complete **only** when all of the following checks are satisfied:
 1. The agreed small feature increment is fully implemented in the appropriate module under `src/`.
 2. Relevant automated unit tests in `tests/` pass cleanly (`pytest`).
-3. The feature is integrated into `app.py` and runs without throwing errors.
+3. The feature is integrated into the application interface (production FastAPI backend and React dashboard, or exploratory `app.py` prototype) and runs without throwing errors.
 4. A short live demo clearly demonstrates the added behavior.
 5. Edge cases and exceptions (nulls, zero-divisions, missing files) are handled gracefully.
 6. `README.md` or experiment notes are updated where applicable.

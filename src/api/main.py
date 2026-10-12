@@ -9,6 +9,7 @@ Exposes REST API endpoints for:
 """
 
 import io
+import math
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -49,6 +50,17 @@ from src.monitoring.performance import (
     PerformanceEvaluationError,
     PerformanceStatus,
     evaluate_batch_performance,
+)
+from src.cost_engine.policy_gate import (
+    DEFAULT_DECAY_THRESHOLD,
+    DEFAULT_DRIFT_PSI_THRESHOLD,
+    DEFAULT_STABLE_PSI_THRESHOLD,
+    PolicyAction,
+    PolicyConfig,
+    PolicyDecision,
+    PolicyGateError,
+    PolicyRuleKey,
+    evaluate_retraining_policy,
 )
 from src.model_engine.trainer import (
     DEFAULT_DATE_COLUMN,
@@ -95,6 +107,70 @@ def get_configured_model_path() -> Path:
 PROCESSED_BATCHES: dict[int, BatchPredictionResult] = {}
 PROCESSED_DRIFT: dict[int, BatchDriftReport] = {}
 PROCESSED_PERFORMANCE: dict[int, BatchPerformanceResult] = {}
+PROCESSED_POLICY: dict[int, PolicyDecision] = {}
+PROCESSED_POLICY_CONFIG: dict[int, PolicyConfig] = {}
+
+
+def serialize_policy_with_config(
+    policy_decision: Optional[PolicyDecision],
+    policy_config: Optional[PolicyConfig],
+) -> Optional[dict[str, Any]]:
+    """Serialize a PolicyDecision and attach the applied configuration dictionary."""
+    if policy_decision is None:
+        return None
+    data = policy_decision.to_dict()
+    if policy_config is not None:
+        cfg_dict = {
+            "decay_threshold": round(float(policy_config.decay_threshold), 4),
+            "stable_psi_threshold": round(float(policy_config.stable_psi_threshold), 4),
+            "drift_psi_threshold": round(float(policy_config.drift_psi_threshold), 4),
+        }
+        data["config"] = cfg_dict
+        data["applied_config"] = cfg_dict
+    return data
+
+
+def resolve_performance_with_decay_threshold(
+    perf: Optional[BatchPerformanceResult],
+    decay_threshold: float,
+) -> Optional[BatchPerformanceResult]:
+    """Derive updated performance metadata using effective decay threshold without re-evaluating metrics."""
+    if perf is None:
+        return None
+    if not perf.labels_available or perf.delta_f1 is None:
+        return BatchPerformanceResult(
+            f1=perf.f1,
+            precision=perf.precision,
+            recall=perf.recall,
+            stockout_incidence=perf.stockout_incidence,
+            labels_available=perf.labels_available,
+            delta_f1=perf.delta_f1,
+            performance_status=perf.performance_status,
+            baseline_f1=perf.baseline_f1,
+            decay_threshold=decay_threshold,
+            message=perf.message,
+        )
+
+    delta_f1 = perf.delta_f1
+    if delta_f1 >= decay_threshold:
+        perf_status = PerformanceStatus.DEGRADED
+        msg = f"Performance degradation detected: delta_F1={delta_f1:.4f} exceeds threshold ({decay_threshold})."
+    else:
+        perf_status = PerformanceStatus.HEALTHY
+        msg = f"Model performance healthy: delta_F1={delta_f1:.4f} within threshold ({decay_threshold})."
+
+    return BatchPerformanceResult(
+        f1=perf.f1,
+        precision=perf.precision,
+        recall=perf.recall,
+        stockout_incidence=perf.stockout_incidence,
+        labels_available=True,
+        delta_f1=delta_f1,
+        performance_status=perf_status,
+        baseline_f1=perf.baseline_f1,
+        decay_threshold=decay_threshold,
+        message=msg,
+    )
 
 # Cached fitted FeatureDriftDetector instance locked on chronological reference window
 _FITTED_DRIFT_DETECTOR: Optional[FeatureDriftDetector] = None
@@ -429,6 +505,14 @@ def get_batches_summary() -> dict[str, Any]:
                 "result": PROCESSED_BATCHES[b_id].to_dict() if is_processed else None,
                 "drift": PROCESSED_DRIFT[b_id].to_dict() if is_processed and b_id in PROCESSED_DRIFT else None,
                 "performance": PROCESSED_PERFORMANCE[b_id].to_dict() if is_processed and b_id in PROCESSED_PERFORMANCE else None,
+                "policy": (
+                    serialize_policy_with_config(
+                        PROCESSED_POLICY.get(b_id),
+                        PROCESSED_POLICY_CONFIG.get(b_id),
+                    )
+                    if is_processed
+                    else None
+                ),
             }
             batch_list.append(b_dict)
 
@@ -458,7 +542,12 @@ def get_batches_summary() -> dict[str, Any]:
 
 
 @app.post("/api/batches/{batch_id}/predict")
-def predict_batch(batch_id: int) -> dict[str, Any]:
+def predict_batch(
+    batch_id: int,
+    decay_threshold: Optional[float] = None,
+    drift_psi_threshold: Optional[float] = None,
+    stable_psi_threshold: Optional[float] = None,
+) -> dict[str, Any]:
     """Score incoming chronological batch slice using the fixed Champion baseline model.
 
     Enforces strict chronological sequence: Batch 1 must be processed before Batch 2.
@@ -469,6 +558,41 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid batch ID {batch_id}. Expected batch 1 or 2.",
         )
+
+    # Validate optional policy threshold query parameters
+    if decay_threshold is not None:
+        if not math.isfinite(decay_threshold) or decay_threshold < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"decay_threshold must be a non-negative finite number, got {decay_threshold}.",
+            )
+    if stable_psi_threshold is not None:
+        if not math.isfinite(stable_psi_threshold) or stable_psi_threshold < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"stable_psi_threshold must be a non-negative finite number, got {stable_psi_threshold}.",
+            )
+    if drift_psi_threshold is not None:
+        if not math.isfinite(drift_psi_threshold) or drift_psi_threshold < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"drift_psi_threshold must be a non-negative finite number, got {drift_psi_threshold}.",
+            )
+    resolved_stable = stable_psi_threshold if stable_psi_threshold is not None else DEFAULT_STABLE_PSI_THRESHOLD
+    resolved_drift = drift_psi_threshold if drift_psi_threshold is not None else DEFAULT_DRIFT_PSI_THRESHOLD
+    if resolved_drift <= resolved_stable:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"drift_psi_threshold ({resolved_drift}) must strictly exceed stable_psi_threshold ({resolved_stable}).",
+        )
+
+    effective_decay = decay_threshold if decay_threshold is not None else DEFAULT_DECAY_THRESHOLD
+    effective_config = PolicyConfig(
+        decay_threshold=effective_decay,
+        stable_psi_threshold=resolved_stable,
+        drift_psi_threshold=resolved_drift,
+    )
+    has_override = any(arg is not None for arg in (decay_threshold, drift_psi_threshold, stable_psi_threshold))
 
     # Check model artifact availability
     model_path = get_configured_model_path()
@@ -490,6 +614,33 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
         cached_result = PROCESSED_BATCHES[batch_id]
         cached_drift = PROCESSED_DRIFT.get(batch_id)
         cached_perf = PROCESSED_PERFORMANCE.get(batch_id)
+        cached_config = PROCESSED_POLICY_CONFIG.get(batch_id)
+
+        # If valid threshold overrides are provided, reuse cached drift & performance telemetry
+        # and update threshold-dependent performance metadata and policy decision without re-running model inference.
+        if has_override:
+            if cached_config != effective_config:
+                updated_perf = resolve_performance_with_decay_threshold(cached_perf, effective_decay)
+                policy_decision = evaluate_retraining_policy(
+                    drift_report=cached_drift,
+                    performance_result=updated_perf,
+                    batch_id=batch_id,
+                    config=effective_config,
+                )
+                if updated_perf is not None:
+                    PROCESSED_PERFORMANCE[batch_id] = updated_perf
+                PROCESSED_POLICY[batch_id] = policy_decision
+                PROCESSED_POLICY_CONFIG[batch_id] = effective_config
+                current_perf = updated_perf
+            else:
+                policy_decision = PROCESSED_POLICY.get(batch_id)
+                current_perf = cached_perf
+            current_config = effective_config
+        else:
+            policy_decision = PROCESSED_POLICY.get(batch_id)
+            current_perf = cached_perf
+            current_config = cached_config if cached_config is not None else effective_config
+
         return {
             "success": True,
             "already_processed": True,
@@ -497,7 +648,8 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
             "message": f"Batch {batch_id} has already been evaluated against Champion Model v1.",
             "result": cached_result.to_dict(),
             "drift": cached_drift.to_dict() if cached_drift is not None else None,
-            "performance": cached_perf.to_dict() if cached_perf is not None else None,
+            "performance": current_perf.to_dict() if current_perf is not None else None,
+            "policy": serialize_policy_with_config(policy_decision, current_config),
         }
 
     # Load model (strictly read-only)
@@ -556,13 +708,14 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
             detail=f"Drift evaluation failed on Batch {batch_id}: {e}",
         )
 
-    # Evaluate supervised model performance on batch
+    # Evaluate supervised model performance on batch (propagate effective decay threshold)
     try:
         y_pred = model.predict(target_batch.X)
         perf_result = evaluate_batch_performance(
             y_true=getattr(target_batch, "y", None),
             y_pred=y_pred,
             baseline_f1=DEFAULT_BASELINE_F1,
+            decay_threshold=effective_decay,
         )
     except Exception as e:
         raise HTTPException(
@@ -570,10 +723,31 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
             detail=f"Performance evaluation failed on Batch {batch_id}: {e}",
         )
 
-    # Atomic state commit: record evaluation, drift, and performance states only after all three succeed
+    # Evaluate retraining policy gate decision on batch monitoring signals
+    try:
+        policy_decision = evaluate_retraining_policy(
+            drift_report=drift_report,
+            performance_result=perf_result,
+            batch_id=batch_id,
+            config=effective_config,
+        )
+    except PolicyGateError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Policy gate evaluation error: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Policy gate evaluation failed on Batch {batch_id}: {e}",
+        )
+
+    # Atomic state commit: record evaluation, drift, performance, policy, and config states
     PROCESSED_BATCHES[batch_id] = eval_result
     PROCESSED_DRIFT[batch_id] = drift_report
     PROCESSED_PERFORMANCE[batch_id] = perf_result
+    PROCESSED_POLICY[batch_id] = policy_decision
+    PROCESSED_POLICY_CONFIG[batch_id] = effective_config
 
     return {
         "success": True,
@@ -583,6 +757,7 @@ def predict_batch(batch_id: int) -> dict[str, Any]:
         "result": eval_result.to_dict(),
         "drift": drift_report.to_dict(),
         "performance": perf_result.to_dict(),
+        "policy": serialize_policy_with_config(policy_decision, effective_config),
     }
 
 
@@ -592,6 +767,8 @@ def reset_batch_simulation() -> dict[str, Any]:
     PROCESSED_BATCHES.clear()
     PROCESSED_DRIFT.clear()
     PROCESSED_PERFORMANCE.clear()
+    PROCESSED_POLICY.clear()
+    PROCESSED_POLICY_CONFIG.clear()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",
