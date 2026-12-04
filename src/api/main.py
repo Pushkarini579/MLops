@@ -83,7 +83,14 @@ from src.model_engine.quality_gate import (
     DEFAULT_MIN_RECALL_FLOOR,
     QualityGateConfig,
     QualityGateError,
+    QualityGateResult,
     train_and_gate_candidate,
+)
+from src.model_engine.registry import (
+    DEFAULT_CRITICAL_F1_FLOOR,
+    DEFAULT_REGISTRY_PATH,
+    ModelRegistry,
+    RegistryError,
 )
 from src.model_engine.trainer import (
     DEFAULT_CANDIDATE_MODEL_PATH,
@@ -115,7 +122,7 @@ CALIBRATED_SCALING_MODEL = RuntimeScalingModel(
 app = FastAPI(
     title="SmartRetrain API",
     version="1.0.0",
-    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 7)",
+    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 8)",
 )
 
 ALLOWED_ORIGINS = [
@@ -143,6 +150,26 @@ def get_configured_candidate_path() -> Path:
     return Path(os.environ.get("SMARTRETRAIN_CANDIDATE_PATH", DEFAULT_CANDIDATE_MODEL_PATH))
 
 
+def get_configured_registry_path() -> Path:
+    """Resolve persistent registry JSON path, auto-isolating alongside test model overrides."""
+    explicit_reg = os.environ.get("SMARTRETRAIN_REGISTRY_PATH")
+    if explicit_reg:
+        return Path(explicit_reg)
+    explicit_model = os.environ.get("SMARTRETRAIN_MODEL_PATH")
+    if explicit_model:
+        return Path(explicit_model).parent / "registry.json"
+    return Path(DEFAULT_REGISTRY_PATH)
+
+
+def get_initialized_registry() -> ModelRegistry:
+    """Return ModelRegistry, auto-registering baseline Champion v1 if artifact exists."""
+    registry = ModelRegistry(registry_path=get_configured_registry_path())
+    model_path = get_configured_model_path()
+    if model_path.is_file():
+        registry.ensure_baseline_registered(baseline_artifact_path=model_path)
+    return registry
+
+
 # In-memory batch execution storage (batch_id -> BatchPredictionResult)
 # Preserves chronological batch inference states in memory without requiring a database.
 PROCESSED_BATCHES: dict[int, BatchPredictionResult] = {}
@@ -158,8 +185,9 @@ PROCESSED_LABELED_COUNTS: dict[int, int] = {}
 PROCESSED_POLICY_STATE_BEFORE: dict[int, PolicyState] = {}
 PROCESSED_POLICY_STATE_AFTER: dict[int, PolicyState] = {}
 
-# Iteration 7 Candidate Evaluation Arena cache (batch_id -> evaluation payload)
+# Iteration 7/8 Candidate Evaluation Arena & Gate Object caches
 PROCESSED_CANDIDATE_ARENA: dict[int, dict[str, Any]] = {}
+PROCESSED_GATE_OBJECTS: dict[int, QualityGateResult] = {}
 
 
 def serialize_policy_with_config(
@@ -748,6 +776,7 @@ def get_batches_summary() -> dict[str, Any]:
             "model_ready": model_ready,
             "cost_ledger": build_cost_ledger_summary(reference_row_count=len(ref_df)),
             "latest_candidate_evaluation": latest_arena,
+            "registry": get_initialized_registry().get_snapshot(),
         }
     except (TemporalValidationError, BatchGenerationError) as e:
         raise HTTPException(
@@ -1239,6 +1268,7 @@ def evaluate_candidate_arena(
         },
     }
     PROCESSED_CANDIDATE_ARENA[target_batch_id] = arena_payload
+    PROCESSED_GATE_OBJECTS[target_batch_id] = gate_result
 
     return {
         "success": True,
@@ -1247,6 +1277,139 @@ def evaluate_candidate_arena(
         "reason_key": gate_result.reason_key.value,
         "message": gate_result.reason,
         "arena": arena_payload,
+    }
+
+
+@app.get("/api/registry/status")
+def get_registry_status(measure_latency: bool = False) -> dict[str, Any]:
+    """Return persistent Model Registry lineage table, active champion pointer, and audit log."""
+    try:
+        registry = get_initialized_registry()
+        snapshot = registry.get_snapshot()
+        deser_ms: Optional[float] = None
+        if measure_latency and snapshot.get("active_version") is not None:
+            _, _, deser_ms = registry.load_active_model()
+        snapshot["active_deserialization_latency_ms"] = (
+            round(deser_ms, 3) if deser_ms is not None else None
+        )
+        return snapshot
+    except RegistryError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+
+@app.post("/api/registry/promote")
+def promote_registry_candidate(
+    batch_id: Optional[int] = None,
+    notes: Optional[str] = None,
+) -> dict[str, Any]:
+    """Promote a Quality-Gate-PROMOTED candidate into the persistent registry as active champion.
+
+    Strictly rejects unvalidated or REJECTED candidates and never deletes prior model binaries.
+    """
+    if not PROCESSED_GATE_OBJECTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Candidate Evaluation Arena run found. Evaluate a candidate before promotion.",
+        )
+
+    target_batch_id = batch_id if batch_id is not None else max(PROCESSED_GATE_OBJECTS.keys())
+    if target_batch_id not in PROCESSED_GATE_OBJECTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"No Candidate Evaluation Arena result recorded for Batch {target_batch_id}.",
+        )
+
+    gate_result = PROCESSED_GATE_OBJECTS[target_batch_id]
+    try:
+        registry = get_initialized_registry()
+        promoted_record = registry.promote_validated_candidate(
+            gate_result=gate_result,
+            notes=notes,
+        )
+    except RegistryError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Model promotion failed: {e}",
+        )
+
+    return {
+        "success": True,
+        "batch_id": target_batch_id,
+        "promoted_version": promoted_record.to_dict(),
+        "message": f"Promoted validated candidate as active champion {promoted_record.version_id}.",
+        "registry": registry.get_snapshot(),
+    }
+
+
+@app.post("/api/registry/rollback")
+def rollback_registry_champion(
+    target_version: Optional[str] = None,
+    reason: str = "One-click rollback to prior known-good champion.",
+) -> dict[str, Any]:
+    """Atomically revert the active champion pointer to the prior known-good version."""
+    try:
+        registry = get_initialized_registry()
+        rb = registry.rollback_model(target_version=target_version, reason=reason)
+    except RegistryError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Rollback failed: {e}",
+        )
+
+    return {
+        "success": True,
+        "message": (
+            f"Rolled back active champion from {rb.previous_version} to {rb.restored_version} "
+            f"in {rb.rollback_recovery_ms:.2f} ms (deserialization: {rb.deserialization_latency_ms:.2f} ms)."
+        ),
+        "rollback": rb.to_dict(),
+        "registry": registry.get_snapshot(),
+    }
+
+
+@app.post("/api/registry/health-check")
+def run_post_deployment_health_check(
+    observed_f1: float,
+    critical_f1_floor: float = DEFAULT_CRITICAL_F1_FLOOR,
+    auto_rollback: bool = False,
+) -> dict[str, Any]:
+    """Evaluate active champion F1 against critical degradation floor and optionally auto-rollback."""
+    try:
+        registry = get_initialized_registry()
+        hc = registry.check_post_deployment_health(
+            observed_f1=observed_f1,
+            critical_f1_floor=critical_f1_floor,
+            auto_rollback=auto_rollback,
+        )
+    except RegistryError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Post-deployment health check failed: {e}",
+        )
+
+    return {
+        "success": True,
+        "message": hc.message,
+        "health_check": hc.to_dict(),
+        "registry": registry.get_snapshot(),
     }
 
 
@@ -1264,6 +1427,7 @@ def reset_batch_simulation() -> dict[str, Any]:
     PROCESSED_POLICY_STATE_BEFORE.clear()
     PROCESSED_POLICY_STATE_AFTER.clear()
     PROCESSED_CANDIDATE_ARENA.clear()
+    PROCESSED_GATE_OBJECTS.clear()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",

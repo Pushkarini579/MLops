@@ -176,6 +176,60 @@ export async function evaluateCandidateArena(options = {}) {
   return data;
 }
 
+export async function getRegistryStatus(measureLatency = false) {
+  const url = measureLatency
+    ? `${API_BASE}/registry/status?measure_latency=true`
+    : `${API_BASE}/registry/status`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to fetch model registry status (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function promoteRegistryCandidate(batchId) {
+  const url =
+    batchId !== undefined && batchId !== null
+      ? `${API_BASE}/registry/promote?batch_id=${encodeURIComponent(batchId)}`
+      : `${API_BASE}/registry/promote`;
+  const res = await fetch(url, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || 'Candidate promotion failed');
+  }
+  return data;
+}
+
+export async function rollbackRegistryChampion(targetVersion = null, reason = null) {
+  const params = new URLSearchParams();
+  if (targetVersion) params.append('target_version', targetVersion);
+  if (reason) params.append('reason', reason);
+  const qs = params.toString();
+  const url = qs ? `${API_BASE}/registry/rollback?${qs}` : `${API_BASE}/registry/rollback`;
+  const res = await fetch(url, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || 'Rollback failed');
+  }
+  return data;
+}
+
+export async function runPostDeploymentHealthCheck(observedF1, autoRollback = false) {
+  const params = new URLSearchParams({
+    observed_f1: String(observedF1),
+    auto_rollback: String(autoRollback),
+  });
+  const res = await fetch(`${API_BASE}/registry/health-check?${params.toString()}`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || 'Post-deployment health check failed');
+  }
+  return data;
+}
+
 export async function resetBatches() {
   const res = await fetch(`${API_BASE}/batches/reset`, {
     method: 'POST',

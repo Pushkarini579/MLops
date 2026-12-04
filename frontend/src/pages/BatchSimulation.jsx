@@ -22,9 +22,18 @@ import {
   Sliders,
   Cpu,
   Award,
+  GitBranch,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
-import { getBatchesSummary, predictBatch, resetBatches, evaluateCandidateArena } from '../services/api';
+import {
+  getBatchesSummary,
+  predictBatch,
+  resetBatches,
+  evaluateCandidateArena,
+  promoteRegistryCandidate,
+  rollbackRegistryChampion,
+  runPostDeploymentHealthCheck,
+} from '../services/api';
 
 /**
  * Resolves visual styling configuration for backend drift status enums.
@@ -469,6 +478,57 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
     }
   }
 
+  async function handlePromoteCandidate(batchId) {
+    if (processing || evaluatingCandidateBatchId !== null) return;
+    setProcessing(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const res = await promoteRegistryCandidate(batchId);
+      const updatedSummary = await getBatchesSummary();
+      setSummary(updatedSummary);
+      setActionMessage(`Model Registry: ${res.message}`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function handleRollback(targetVersion = null) {
+    if (processing || evaluatingCandidateBatchId !== null) return;
+    setProcessing(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const res = await rollbackRegistryChampion(targetVersion);
+      const updatedSummary = await getBatchesSummary();
+      setSummary(updatedSummary);
+      setActionMessage(`Instant Rollback: ${res.message}`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function handleSimulateHealthShock() {
+    if (processing || evaluatingCandidateBatchId !== null) return;
+    setProcessing(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const res = await runPostDeploymentHealthCheck(0.42, true);
+      const updatedSummary = await getBatchesSummary();
+      setSummary(updatedSummary);
+      setActionMessage(`Post-Deployment Health Check: ${res.message}`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
   async function handleReset() {
     if (processing) return;
     try {
@@ -898,6 +958,150 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
               </div>
             )}
           </div>
+
+          {/* Iteration 8: Model Registry, Version Lineage & Instant Rollback */}
+          {summary.registry && (
+            <div className="neu-card rounded-3xl p-6 sm:p-7 space-y-4">
+              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center pb-4 border-b border-[#DFE7F1]">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-[#EEF2FF] text-[#4F46E5]">
+                    <GitBranch className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-bold text-[#14213D]">
+                      Model Registry, Version Lineage &amp; Instant Rollback
+                    </h2>
+                    <p className="text-[11px] text-[#7A8B9E]">
+                      Persistent version lineage ({summary.registry.registry_path}) with atomic champion pointer switching and zero binary deletion
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F8F0] px-3 py-1 text-[11px] font-bold text-[#20B981] border border-[#20B981]/30">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>Active Champion: {summary.registry.active_version || 'None'}</span>
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={handleSimulateHealthShock}
+                    disabled={processing || !summary.registry.active_version}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#F59E0B]/40 bg-[#FEF4E6] px-3 py-1.5 text-[11px] font-bold text-[#D97706] hover:bg-[#FDE8C8] disabled:opacity-40 cursor-pointer"
+                    title="Simulate post-deployment critical failure (F1 = 0.42 < 0.50 floor) with auto-rollback"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    <span>Health Check Shock (F1 &lt; 0.50)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRollback()}
+                    disabled={processing || !summary.registry.can_rollback}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#F16B7A] px-3.5 py-1.5 text-[11px] font-bold text-white shadow-sm hover:bg-[#DC4F60] disabled:opacity-40 cursor-pointer"
+                    title="Atomically revert active champion pointer to prior known-good version"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>One-Click Rollback</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Model Lineage Table */}
+              {summary.registry.versions?.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs min-w-[680px]">
+                    <thead>
+                      <tr className="border-b border-[#DFE7F1] text-[10px] font-bold uppercase tracking-wider text-[#7A8B9E]">
+                        <th className="py-2 pr-3">Version</th>
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2 pr-3">Validation F1</th>
+                        <th className="py-2 pr-3">Precision / Recall</th>
+                        <th className="py-2 pr-3">SHA-256 Digest</th>
+                        <th className="py-2 pr-3">Artifact Path</th>
+                        <th className="py-2 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#EEF3F8]">
+                      {summary.registry.versions.map((ver) => {
+                        const isActive = ver.version_id === summary.registry.active_version;
+                        return (
+                          <tr key={ver.version_id} className={isActive ? 'bg-[#F4FAF7]' : ''}>
+                            <td className="py-2.5 pr-3 font-bold text-[#14213D] font-mono">
+                              {ver.version_id}
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <span
+                                className={`inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-bold border ${
+                                  ver.status === 'active_champion'
+                                    ? 'bg-[#E6F8F0] text-[#20B981] border-[#20B981]/30'
+                                    : ver.status === 'rolled_back'
+                                    ? 'bg-[#FDECEE] text-[#F16B7A] border-[#F16B7A]/30'
+                                    : 'bg-[#EEF3F8] text-[#526581] border-[#DFE7F1]'
+                                }`}
+                              >
+                                {formatRuleKey(ver.status.toUpperCase())}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-3 font-bold tabular-nums text-[#14213D]">
+                              {formatFloatValue(ver.metrics?.f1)}
+                            </td>
+                            <td className="py-2.5 pr-3 tabular-nums text-[#526581]">
+                              {formatFloatValue(ver.metrics?.precision)} / {formatFloatValue(ver.metrics?.recall)}
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono text-[11px] text-[#7A8B9E]">
+                              {ver.sha256 ? `${ver.sha256.slice(0, 12)}…` : '—'}
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono text-[11px] text-[#526581]">
+                              {ver.artifact_path}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              {isActive ? (
+                                <span className="text-[10px] font-bold text-[#20B981]">Active</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRollback(ver.version_id)}
+                                  disabled={processing}
+                                  className="rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 text-[10px] font-bold text-[#2878E5] hover:bg-[#E8F1FC] disabled:opacity-40 cursor-pointer"
+                                >
+                                  Restore {ver.version_id}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#F8FAFC] p-3 text-xs text-[#7A8B9E] border border-[#DFE7F1]">
+                  No model versions registered yet. Train the baseline model to initialize Champion v1.
+                </div>
+              )}
+
+              {/* Latest Registry Audit Event */}
+              {summary.registry.audit_log?.length > 0 && (() => {
+                const lastEvt = summary.registry.audit_log[summary.registry.audit_log.length - 1];
+                return (
+                  <div className="rounded-xl bg-[#F0F5FA] p-3 text-[11px] border border-[#DCE6F2] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-[#526581]">
+                      <Info className="h-3.5 w-3.5 text-[#2878E5] shrink-0" />
+                      <span>
+                        <strong className="text-[#14213D]">Latest Audit Event ({lastEvt.event}):</strong> {lastEvt.detail}
+                      </span>
+                    </div>
+                    {lastEvt.rollback_recovery_ms !== undefined && (
+                      <span className="shrink-0 rounded-full bg-white px-2.5 py-0.5 text-[10px] font-bold text-[#2878E5] border border-[#DCE6F2] tabular-nums">
+                        Recovery: {lastEvt.rollback_recovery_ms} ms
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Sequential Evaluation Batches */}
           <div className="space-y-6">
@@ -1627,9 +1831,22 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                                     </div>
                                   </div>
 
-                                  <p className="text-xs font-medium text-[#14213D] leading-relaxed">
-                                    {gate.reason}
-                                  </p>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <p className="text-xs font-medium text-[#14213D] leading-relaxed">
+                                      {gate.reason}
+                                    </p>
+                                    {isPromoted && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handlePromoteCandidate(batch.batch_id)}
+                                        disabled={processing}
+                                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#20B981] px-3.5 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-[#169C6C] disabled:opacity-50 cursor-pointer shrink-0"
+                                      >
+                                        <GitBranch className="h-3.5 w-3.5" />
+                                        <span>Promote to Active Champion</span>
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
 
                                 {/* Side-by-Side Champion vs Candidate Metrics */}

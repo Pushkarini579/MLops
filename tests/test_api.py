@@ -1566,3 +1566,116 @@ def test_api_candidate_evaluate_runs_on_approved_batch_and_preserves_champion(
             os.environ["SMARTRETRAIN_CANDIDATE_PATH"] = old_cand_env
         else:
             os.environ.pop("SMARTRETRAIN_CANDIDATE_PATH", None)
+
+
+# =============================================================================
+# Iteration 8 — Model Registry, Promotion & Instant Rollback API Tests
+# =============================================================================
+
+
+def test_api_registry_status_initializes_v1_and_blocks_invalid_promote(isolate_model_path: Path):
+    """Verify GET /api/registry/status auto-registers v1 and POST /api/registry/promote rejects unvalidated state."""
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    st = client.get("/api/registry/status?measure_latency=true")
+    assert st.status_code == 200
+    body = st.json()
+    assert body["active_version"] == "v1"
+    assert body["version_count"] == 1
+    assert body["can_rollback"] is False
+    assert body["active_deserialization_latency_ms"] >= 0.0
+
+    # Cannot promote without an Arena run
+    res_prom = client.post("/api/registry/promote")
+    assert res_prom.status_code == 400
+    assert "No Candidate Evaluation Arena run" in res_prom.json()["detail"]
+
+    # Cannot rollback when only v1 exists
+    res_rb = client.post("/api/registry/rollback")
+    assert res_rb.status_code == 400
+    assert "at least 2 registered" in res_rb.json()["detail"]
+
+
+def test_api_registry_full_promote_health_alert_and_instant_rollback(
+    isolate_model_path: Path, tmp_path: Path
+):
+    """Verify full lifecycle: promote validated v2 -> detect critical F1 < 0.50 -> instant rollback to v1."""
+    from src.model_engine.quality_gate import (
+        ModelBenchmarkMetrics,
+        QualityGateConfig,
+        QualityGateReasonKey,
+        QualityGateResult,
+        QualityGateStatus,
+    )
+    from src.api.main import PROCESSED_GATE_OBJECTS
+
+    _create_mock_fitted_model(isolate_model_path)
+    cand_path = tmp_path / "candidate_v2.joblib"
+    _create_mock_fitted_model(cand_path)
+
+    client.post("/api/batches/reset")
+
+    # 1. Rejected candidate in arena MUST be blocked from registry promotion
+    rejected_gate = QualityGateResult(
+        decision=QualityGateStatus.REJECTED,
+        reason_key=QualityGateReasonKey.F1_IMPROVEMENT_INSUFFICIENT,
+        reason="Insufficient gain",
+        champion_metrics=ModelBenchmarkMetrics(0.69, 0.67, 0.72, 1000, 0.45),
+        candidate_metrics=ModelBenchmarkMetrics(0.70, 0.68, 0.72, 1000, 0.45),
+        f1_delta=0.01,
+        precision_delta=0.01,
+        recall_delta=0.0,
+        f1_gate_passed=False,
+        recall_gate_passed=False,
+        champion_preserved=True,
+        config=QualityGateConfig(),
+        candidate_path=str(cand_path),
+    )
+    PROCESSED_GATE_OBJECTS[1] = rejected_gate
+    res_rej = client.post("/api/registry/promote?batch_id=1")
+    assert res_rej.status_code == 400
+    assert "Cannot promote unvalidated/rejected candidate" in res_rej.json()["detail"]
+
+    # 2. Validated PROMOTED candidate registers as v2 and activates
+    promoted_gate = QualityGateResult(
+        decision=QualityGateStatus.PROMOTED,
+        reason_key=QualityGateReasonKey.CANDIDATE_PROMOTED,
+        reason="Candidate beat champion on both gates",
+        champion_metrics=ModelBenchmarkMetrics(0.69, 0.67, 0.72, 1000, 0.45),
+        candidate_metrics=ModelBenchmarkMetrics(0.78, 0.76, 0.81, 1000, 0.45),
+        f1_delta=0.09,
+        precision_delta=0.09,
+        recall_delta=0.09,
+        f1_gate_passed=True,
+        recall_gate_passed=True,
+        champion_preserved=False,
+        config=QualityGateConfig(),
+        candidate_path=str(cand_path),
+    )
+    PROCESSED_GATE_OBJECTS[2] = promoted_gate
+    res_prom = client.post("/api/registry/promote?batch_id=2")
+    assert res_prom.status_code == 200
+    prom_data = res_prom.json()
+    assert prom_data["promoted_version"]["version_id"] == "v2"
+    assert prom_data["registry"]["active_version"] == "v2"
+    assert prom_data["registry"]["can_rollback"] is True
+
+    # 3. Post-deployment critical health check (F1=0.41 < 0.50) alerts & auto-rolls back to v1
+    res_hc = client.post("/api/registry/health-check?observed_f1=0.41&auto_rollback=true")
+    assert res_hc.status_code == 200
+    hc_data = res_hc.json()
+    assert hc_data["health_check"]["alert_triggered"] is True
+    assert hc_data["health_check"]["auto_rollback_executed"] is True
+    assert hc_data["health_check"]["rollback_result"]["restored_version"] == "v1"
+    assert hc_data["health_check"]["rollback_result"]["rollback_recovery_ms"] >= 0.0
+    assert hc_data["registry"]["active_version"] == "v1"
+
+    # Both binaries still exist on disk
+    assert isolate_model_path.is_file()
+    assert cand_path.is_file()
+
+    # Manual rollback back to v2 works cleanly too
+    res_rb2 = client.post("/api/registry/rollback?target_version=v2")
+    assert res_rb2.status_code == 200
+    assert res_rb2.json()["registry"]["active_version"] == "v2"
