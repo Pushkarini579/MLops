@@ -205,9 +205,9 @@ export default function Overview({
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-[#7A8B9E]">Unique Series</span>
+                <span className="text-[#7A8B9E]">Calendar Days</span>
                 <span className="font-semibold text-[#14213D]">
-                  {datasetSummary?.unique_dates ? `${datasetSummary.unique_dates} days` : '111'}
+                  {datasetSummary?.unique_dates ? `${datasetSummary.unique_dates} days` : '90 days'}
                 </span>
               </div>
             </div>

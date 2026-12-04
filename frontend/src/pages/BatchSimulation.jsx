@@ -625,9 +625,13 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
         <div className="flex items-center gap-3">
           <button
             onClick={handleReset}
-            disabled={processing || processedCount === 0}
+            disabled={
+              processing ||
+              runningScenario ||
+              (processedCount === 0 && !(cumulativeEconomicLedger?.total_batches > 0))
+            }
             className="inline-flex items-center gap-2 rounded-2xl border border-[#DFE7F1] bg-white px-4 py-2.5 text-xs font-semibold text-[#526581] shadow-sm transition-all hover:bg-[#F0F5FA] hover:text-[#14213D] active:scale-95 disabled:opacity-40 cursor-pointer"
-            title="Reset stream state to re-evaluate from Batch 1"
+            title="Reset stream state and scenario economic savings cache"
           >
             <RotateCcw className={`h-3.5 w-3.5 ${processing ? 'animate-spin' : ''}`} />
             <span>Reset Stream</span>

@@ -15,8 +15,10 @@ data/raw/*
 data/processed/*
 !data/processed/.gitkeep
 
-# Model store: Ignore heavy binary weights
+# Model store: Ignore heavy binary weights and runtime registry state
 models_store/*.joblib
+models_store/registry.json
+models_store/*.tmp.*
 !models_store/.gitkeep
 
 # OS / Editor artifacts
