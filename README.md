@@ -2,13 +2,13 @@
 
 SmartRetrain is a production-grade machine learning platform for monitoring data quality, temporal batch evaluation, feature distribution shift (covariate drift), and supervised model performance decay in high-volume retail supply-chain demand and stockout prediction models.
 
-Current Milestone: **Iteration 8 — Model Registry, Promotion & Instant Rollback** (Persistent `registry.json` Version Lineage, Quality-Gate-Enforced Champion Promotion, Zero-Delete Binary Preservation, Instant Rollback Recovery, and Post-Deployment Health Check Alerts).
+Current Milestone: **Iteration 9 — Complete End-to-End Platform (Demonstration Scenario Suite, Cumulative Economic Savings Ledger & Final Evaluation)** — All 9 roadmap iterations complete.
 
 ---
 
 ## 1. System Architecture and Repository Layout
 
-The platform follows a modular architecture separating data validation, baseline/candidate modeling, quality gating, persistent version registry, statistical monitoring, cost-aware governance, REST API delivery, and the interactive user interface:
+The platform follows a modular architecture separating data validation, baseline/candidate modeling, quality gating, persistent version registry, statistical monitoring, cost-aware governance, reproducible scenario simulation, REST API delivery, and the interactive user interface:
 
 ```text
 miniproj/
@@ -37,12 +37,15 @@ miniproj/
 │   │   ├── profiler.py                     # Wall-clock runtime and RSS peak RAM profiler
 │   │   ├── pricing_proxy.py                # AWS c5.xlarge ($0.170/hr) proxy cost & O(N log N) scaling estimator
 │   │   └── policy_gate.py                  # Tri-state & stateful cost-aware policy gate (persistence, cooldown, volume)
+│   ├── simulation/
+│   │   ├── __init__.py                     # Simulation module exports
+│   │   └── scenario_manager.py             # 3 reproducible scenarios (Stable, Gradual Drift, Abrupt Shock) & Economic Ledger
 │   └── api/
-│       └── main.py                         # FastAPI REST endpoints with atomic caches, ledger, Arena, & Registry
+│       └── main.py                         # FastAPI REST endpoints (Batches, Cost Ledger, Arena, Registry, Scenarios)
 ├── frontend/                               # React 19 + Vite dashboard
 │   ├── src/
 │   │   ├── pages/
-│   │   │   ├── BatchSimulation.jsx         # Multi-signal simulation, Cost Ledger, Candidate Arena, & Model Registry
+│   │   │   ├── BatchSimulation.jsx         # Simulation, Cost Ledger, Arena, Model Registry, & Scenario Savings Suite
 │   │   │   ├── DatasetValidation.jsx       # Schema and data contract validation interface
 │   │   │   ├── ModelTraining.jsx           # Baseline training and profiling interface
 │   │   │   └── Overview.jsx                # High-level system overview
@@ -50,8 +53,8 @@ miniproj/
 │   │   └── services/
 │   │       └── api.js                      # REST API client
 │   └── package.json
-├── tests/                                  # Automated test suite (338 collected pytest cases passed in latest run)
-│   ├── test_api.py                         # FastAPI endpoints, ledger, Arena, Registry, & caches (49 test functions)
+├── tests/                                  # Automated test suite (347 collected pytest cases passed in latest run)
+│   ├── test_api.py                         # FastAPI endpoints, ledger, Arena, Registry, & Scenarios (51 test functions)
 │   ├── test_app.py                         # Minimal Streamlit MVP prototype tests (4 test functions)
 │   ├── test_batch_generator.py             # Chronological slicing & labeled sample volume tests (11 test functions)
 │   ├── test_drift_detector.py              # PSI & KS mathematical & architectural tests (54 test functions)
@@ -62,16 +65,17 @@ miniproj/
 │   ├── test_profiler.py                    # Runtime & memory profiler tests (8 test functions)
 │   ├── test_quality_gate.py                # Dual-validation candidate promotion/rejection & leakage tests (12 test functions)
 │   ├── test_registry.py                    # Atomic registry persistence, promotion, health check, & rollback (7 test functions)
+│   ├── test_scenario_manager.py            # Reproducible scenario suite & Economic Savings Ledger tests (7 test functions)
 │   ├── test_temporal.py                    # Temporal ordering & leakage tests (12 test functions)
 │   ├── test_trainer.py                     # Baseline & isolated candidate model training (27 test functions)
 │   └── test_validator.py                   # Data validation & schema integrity tests (17 test functions)
-├── experiments.ipynb                       # Grounded empirical drift, policy, scaling, & quality gate notebook (32 cells)
+├── experiments.ipynb                       # Grounded empirical drift, policy, scaling, quality gate, & savings notebook (35 cells)
 ├── requirements.txt                        # Python dependencies
 └── WORK_BREAKDOWN_AND_EXPERIMENT_GUIDE.md  # Engineering specification and milestones
 ```
 
 > [!NOTE]
-> **Test Inventory Accounting:** The repository defines **287 static test functions** (`def test_*`) across 14 test modules. When executed via `pytest`, parametrization expands these definitions into **338 collected test cases**, all of which passed in the full verification run (`338 passed in 81.94s`). Static function counts are listed per file above to accurately reflect physical test definitions without conflating them with parametrized execution cases.
+> **Test Inventory Accounting:** The repository defines **296 static test functions** (`def test_*`) across 15 test modules. When executed via `pytest`, parametrization expands these definitions into **347 collected test cases**, all of which passed in the full verification run (`347 passed in 85.47s`). Static function counts are listed per file above to accurately reflect physical test definitions without conflating them with parametrized execution cases.
 
 ---
 
@@ -289,7 +293,7 @@ Once a candidate clears the Iteration 7 Quality Gate (`PROMOTED`), Iteration 8 (
 
 ### A. Atomic Persistent Registry Contract (`models_store/registry.json`)
 - **Version Lineage & Crash-Safe Persistence:** `ModelRegistry` tracks every registered model version (`v1`, `v2`, ...) with `artifact_path`, `artifact_sha256`, `created_at_utc`, `promoted_at_utc`, `rolled_back_at_utc`, validation `metrics`, `status` (`active_champion`, `archived`, `rolled_back`), `parent_version`, and `metadata`. Every state mutation writes to a temporary file (`.tmp.<pid>`) and atomically swaps via `os.replace()`, ensuring lineage survives restarts without JSON corruption.
-- **Strict Promotion Enforcement:** `promote_candidate()` requires a validated Iteration 7 `QualityGateDecision` with `verdict == "PROMOTED"`. Unvalidated models or `REJECTED` candidates raise `RegistryError` (HTTP `409 Conflict` via FastAPI).
+- **Strict Promotion Enforcement:** `promote_validated_candidate()` requires a validated Iteration 7 `QualityGateResult` with `decision == PROMOTED`. Unvalidated models or `REJECTED` candidates raise `RegistryError` (HTTP `400 Bad Request` via FastAPI).
 - **Zero-Delete Binary Preservation:** Promoting `v2` archives `v1` in registry metadata while preserving `models_store/model_v1.joblib` bit-for-bit untouched on disk so prior versions are always available for instant rollback.
 
 ### B. Instant Rollback & Post-Deployment Health Checks
@@ -298,14 +302,37 @@ Once a candidate clears the Iteration 7 Quality Gate (`PROMOTED`), Iteration 8 (
 
 ### C. Registry REST API & React Dashboard Controls
 - `GET /api/registry/status` — Returns active champion version, full version lineage table, rollback audit history, and registry path (also embedded as `registry` in `GET /api/batches/summary`).
-- `POST /api/registry/promote` — Promotes a `PROMOTED` Candidate Arena verdict into the active champion slot (`v2`, `v3`, ...), returning `409` if the candidate was `REJECTED` or unvalidated.
+- `POST /api/registry/promote` — Promotes a `PROMOTED` Candidate Arena verdict into the active champion slot (`v2`, `v3`, ...), returning `400` if the candidate was `REJECTED` or unvalidated.
 - `POST /api/registry/rollback` — Executes one-click rollback to the prior archived champion (or explicit `target_version`), returning deserialization and total recovery latency in milliseconds.
 - `POST /api/registry/health-check` — Runs post-deployment health evaluation against `critical_f1_floor` (default `0.50`) with optional `auto_rollback`.
 - **React Dashboard (`BatchSimulation.jsx`):** Adds a **Promote to Active Champion** button on `PROMOTED` Arena verdicts plus a dedicated **Model Registry, Version Lineage & Instant Rollback** panel featuring the active champion badge, version lineage table with SHA-256 digests, **One-Click Rollback**, **Simulate Health Shock (F1 < 0.50)** auto-rollback trigger, and recovery latency audit log.
 
 ---
 
-## 9. Setup, Execution, and Verification Commands
+## 9. Demonstration Scenario Suite & Cumulative Economic Savings Ledger (Iteration 9)
+
+Iteration 9 (`src/simulation/scenario_manager.py`) unifies the entire platform with **3 deterministic, 6-batch demonstration scenarios** executed live against Champion v1 (`models_store/model_v1.joblib`) and a strictly reconcilable **Cumulative Economic Savings Ledger** comparing **Naive Fixed-Schedule Retraining** (retraining every labeled batch) vs. **SmartRetrain**.
+
+### A. Empirical Final Evaluation (`experiments.ipynb`, Experiment 11.1)
+
+| Demonstration Scenario | Batches | Naive Retrains | SmartRetrain | Retrains Avoided | Reduction | Compute Saved | Proxy USD Saved | Live Candidate Gate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **1. Stable Operations (`stable`)** | 6 | 6 | 0 | 6 | **100.0%** | `3.9516s` | `$0.0002` | N/A (0 retrains triggered) |
+| **2. Gradual Drift & Cooldown (`gradual_drift`)** | 6 | 6 | 1 | 5 | **83.3%** | `3.3078s` | `$0.0002` | N/A (optional) |
+| **3. Abrupt Market Shock (`abrupt_shock`)** | 6 | 6 | 1 | 5 | **83.3%** | `3.2786s` | `$0.0002` | **`PROMOTED`** ($F_1$: `0.4150` $\to$ `0.9130`, Recall `0.8961`) |
+| **Cumulative Ledger (All 3 Scenarios)** | **18** | **18** | **2** | **16** | **88.9%** | **`10.5380s`** | **`$0.0005`** | Champion v1 SHA-256 preserved |
+
+*Economic Accounting Integrity:* Across all 18 labeled batches, `smart_retrains + retrains_avoided == naive_retrains`, `smart_compute_seconds_spent + compute_seconds_saved == naive_compute_seconds`, and `smart_cost_usd_spent + cost_usd_saved == naive_cost_usd` (`AWS c5.xlarge` `$0.170/hr` proxy on 50k sample scale).
+
+### B. Scenario Suite API & Interactive Dashboard
+- `GET /api/scenarios` — Lists all 3 reproducible scenarios (`stable`, `gradual_drift`, `abrupt_shock`) and cumulative economic ledger summary.
+- `POST /api/scenarios/{scenario_id}/run` — Runs the selected 6-batch scenario live against Champion v1 with configurable policy overrides and optional `evaluate_candidate=true` live Quality Gate verification.
+- `GET /api/scenarios/ledger` — Returns the aggregated Cumulative Economic Savings Ledger across all executed scenarios.
+- **React Dashboard (`BatchSimulation.jsx`):** Includes the interactive **Demonstration Scenario Suite & Cumulative Economic Savings Ledger** card with scenario selector tiles, Naive vs. SmartRetrain savings counters, 6-batch telemetry & cooldown timeline table, and live Candidate Quality Gate verdict banner.
+
+---
+
+## 10. Setup, Execution, and Verification Commands
 
 ### Environment Setup
 ```bash
@@ -325,14 +352,14 @@ cd ..
 
 ### Running Automated Test Suite
 > [!NOTE]
-> **Test Inventory & Execution Accounting:** The test suite defines **287 static test functions** across 14 test modules. Through pytest parametrization, these expand to **338 collected test cases**, all of which passed in the full verification run (`338 passed in 81.94s`).
+> **Test Inventory & Execution Accounting:** The test suite defines **296 static test functions** across 15 test modules. Through pytest parametrization, these expand to **347 collected test cases**, all of which passed in the full verification run (`347 passed in 85.47s`).
 
 ```bash
-# Run complete test suite (338 collected test cases)
+# Run complete test suite (347 collected test cases)
 python -m pytest -v
 
-# Run focused Iteration 8 registry, quality gate, policy, and API tests
-python -m pytest tests/test_registry.py tests/test_quality_gate.py tests/test_policy_gate.py tests/test_api.py -v
+# Run focused Iteration 8/9 scenario, registry, quality gate, and API tests
+python -m pytest tests/test_scenario_manager.py tests/test_registry.py tests/test_quality_gate.py tests/test_api.py -v
 ```
 
 ### Running Backend API
@@ -352,7 +379,10 @@ Key Endpoints:
 - `POST /api/registry/promote` — Promotes a `PROMOTED` candidate to active champion without deleting prior `.joblib` binaries
 - `POST /api/registry/rollback` — Atomically rolls back active champion pointer and reports deserialization/recovery latency in ms
 - `POST /api/registry/health-check` — Evaluates post-deployment $F_1$ against critical floor (`0.50`) with optional `auto_rollback`
-- `POST /api/batches/reset` — Atomically clears prediction, drift, performance, policy, cost ledger, and Candidate Arena caches
+- `GET  /api/scenarios` — Pre-packaged 6-batch demonstration scenarios and cumulative economic savings summary
+- `POST /api/scenarios/{scenario_id}/run` — Executes `stable`, `gradual_drift`, or `abrupt_shock` live against Champion v1
+- `GET  /api/scenarios/ledger` — Cumulative Naive vs. SmartRetrain economic savings ledger across executed scenarios
+- `POST /api/batches/reset` — Atomically clears prediction, drift, performance, policy, cost ledger, Candidate Arena, and Scenario caches
 
 ### Running Frontend Dashboard
 ```bash
@@ -370,9 +400,9 @@ npm run build
 
 ---
 
-## 10. Current Implementation Status & Governance
+## 11. Current Implementation Status & Governance
 
-### Completed Capabilities
+### Completed Capabilities (Iterations 1–9 Complete)
 - [x] Strict chronological data validator and batch slicer with zero future-data leakage and cumulative labeled sample tracking (`sample_freshretail_50k.csv`).
 - [x] Persisted champion baseline model (`models_store/model_v1.joblib`, SHA-256: `00ba70eca887144f1e8d862d10b5c1d27dbaf836ae19c71bf8eaae1605e8963a`).
 - [x] Reference-locked Population Stability Index (PSI) drift engine with epsilon smoothing and categorical exclusions.
@@ -384,11 +414,10 @@ npm run build
 - [x] Safe isolated candidate model training (`src/model_engine/trainer.py::train_candidate_model`) with champion overwrite protection and atomic staging.
 - [x] Dual-validation Candidate Quality Gate (`src/model_engine/quality_gate.py`) enforcing $\Delta F_1 \ge +0.03$, Recall safety floor $\ge 0.75$, identical held-out chronological splits, anti-leakage verification, and policy approval gating.
 - [x] Persistent JSON Model Registry (`src/model_engine/registry.py`) with atomic `registry.json` writes, quality-gate-enforced promotion, zero-delete binary preservation, post-deployment health checks (`F1 < 0.50` auto-rollback), and instant rollback recovery.
-- [x] Atomic FastAPI cache orchestration with threshold/cost-aware overrides, `GET /api/cost/ledger`, Candidate Evaluation Arena endpoints (`/api/candidate/*`), and Model Registry endpoints (`/api/registry/*`).
-- [x] Neumorphic React BatchSimulation dashboard with multi-signal telemetry matrix, retraining policy decision cards, interactive Cost-Aware Compute Ledger, Candidate Evaluation Arena, and Model Registry Lineage & One-Click Rollback panel.
-- [x] Automated test suite verified: 338 collected pytest cases passed in full execution (across 287 static test functions in 14 test modules).
+- [x] Reproducible 3-scenario demonstration suite (`src/simulation/scenario_manager.py`: Stable, Gradual Drift, Abrupt Shock) with reconcilable Naive vs. SmartRetrain Cumulative Economic Savings Ledger (88.9% retrain reduction across 18 evaluated batches).
+- [x] Atomic FastAPI REST orchestration (`/api/batches/*`, `/api/cost/ledger`, `/api/candidate/*`, `/api/registry/*`, `/api/scenarios/*`) and neumorphic React 19 dashboard.
+- [x] Grounded empirical notebook (`experiments.ipynb`, 35 cells) and full automated test suite verified: **347 collected pytest cases passed** (across 296 static test functions in 15 test modules).
 
-### Current Limitations
-- **Scenario Suite & Economic Ledger Polish:** Pre-packaged multi-batch demonstration scenarios (Stable / Gradual Drift / Abrupt Shock in `src/simulation/scenario_manager.py`) and end-to-end comparative savings reporting (Naive vs. SmartRetrain) are scheduled for **Iteration 9**, in accordance with `WORK_BREAKDOWN_AND_EXPERIMENT_GUIDE.md`.
-- **Estimated Cloud Proxy:** Monetary compute costs are estimated proxies derived from local runtime and reference hourly rate assumptions, not actual cloud provider bills.
-- **Client-Side Visual Verification:** Automated checks cover linting and production bundle compilation; live visual inspection requires manual user browser testing.
+### Governance & Operational Notes
+- **Estimated Cloud Proxy:** Monetary compute costs are estimated proxies derived from empirically calibrated local runtime and reference hourly rate assumptions (`AWS c5.xlarge`, `$0.170/hr`), not actual cloud provider bills.
+- **Client-Side Visual Verification:** Automated checks verify FastAPI endpoints, JSON schemas, `oxlint` (0 errors), and `vite build` production compilation; live browser layout inspection is performed interactively via `uvicorn` + `npm run dev`.

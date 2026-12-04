@@ -1679,3 +1679,81 @@ def test_api_registry_full_promote_health_alert_and_instant_rollback(
     res_rb2 = client.post("/api/registry/rollback?target_version=v2")
     assert res_rb2.status_code == 200
     assert res_rb2.json()["registry"]["active_version"] == "v2"
+
+
+# ---------------------------------------------------------------------------
+# Iteration 9: Demonstration Scenarios & Cumulative Economic Savings Ledger API
+# ---------------------------------------------------------------------------
+
+
+def test_api_scenarios_catalog_and_error_handling(isolate_model_path: Path):
+    """Verify GET /api/scenarios lists all 3 scenarios and unknown/invalid params return proper codes."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res = client.get("/api/scenarios")
+    assert res.status_code == 200
+    data = res.json()
+    assert [s["scenario_id"] for s in data["scenarios"]] == [
+        "stable",
+        "gradual_drift",
+        "abrupt_shock",
+    ]
+    assert data["executed_count"] == 0
+    assert data["cumulative_economic_ledger"]["total_batches"] == 0
+
+    # Unknown scenario returns 404
+    res_missing = client.post("/api/scenarios/unknown_scenario/run")
+    assert res_missing.status_code == 404
+
+    # Invalid negative cooldown returns 400
+    res_bad = client.post("/api/scenarios/stable/run?cooldown_batches=-2")
+    assert res_bad.status_code == 400
+
+
+def test_api_scenarios_run_cumulative_economic_ledger_and_reset(isolate_model_path: Path):
+    """Verify running scenarios populates cumulative economic savings ledger and resets cleanly."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # 1. Run Stable scenario -> 0 smart retrains vs 6 naive retrains (100% saved)
+    res_stable = client.post("/api/scenarios/stable/run")
+    assert res_stable.status_code == 200
+    d_stable = res_stable.json()
+    assert d_stable["success"] is True
+    assert d_stable["run"]["economic_ledger"]["naive_retrains"] == 6
+    assert d_stable["run"]["economic_ledger"]["smart_retrains"] == 0
+    assert d_stable["run"]["economic_ledger"]["retrain_reduction_pct"] == 100.0
+
+    # 2. Run Gradual Drift -> 1 smart retrain vs 6 naive retrains (83.33% saved)
+    res_grad = client.post("/api/scenarios/gradual_drift/run")
+    assert res_grad.status_code == 200
+    d_grad = res_grad.json()
+    assert d_grad["run"]["economic_ledger"]["smart_retrains"] == 1
+    assert d_grad["run"]["economic_ledger"]["retrains_avoided"] == 5
+
+    # 3. Cumulative economic ledger combines both runs (12 naive, 1 smart, 11 avoided)
+    res_ledger = client.get("/api/scenarios/ledger")
+    assert res_ledger.status_code == 200
+    l_data = res_ledger.json()
+    assert l_data["executed_count"] == 2
+    cum = l_data["cumulative_economic_ledger"]
+    assert cum["total_batches"] == 12
+    assert cum["naive_retrains"] == 12
+    assert cum["smart_retrains"] == 1
+    assert cum["retrains_avoided"] == 11
+    assert cum["compute_seconds_saved"] > 0.0
+    assert cum["cost_usd_saved"] > 0.0
+
+    # 4. Reset clears scenario cache cleanly
+    client.post("/api/batches/reset")
+    res_after_reset = client.get("/api/scenarios/ledger")
+    assert res_after_reset.status_code == 200
+    assert res_after_reset.json()["executed_count"] == 0
+    assert res_after_reset.json()["cumulative_economic_ledger"]["total_batches"] == 0

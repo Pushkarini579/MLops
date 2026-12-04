@@ -92,6 +92,13 @@ from src.model_engine.registry import (
     ModelRegistry,
     RegistryError,
 )
+from src.simulation.scenario_manager import (
+    ScenarioManagerError,
+    ScenarioRunResult,
+    aggregate_economic_ledgers,
+    list_scenarios,
+    run_scenario,
+)
 from src.model_engine.trainer import (
     DEFAULT_CANDIDATE_MODEL_PATH,
     DEFAULT_DATE_COLUMN,
@@ -122,7 +129,7 @@ CALIBRATED_SCALING_MODEL = RuntimeScalingModel(
 app = FastAPI(
     title="SmartRetrain API",
     version="1.0.0",
-    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 8)",
+    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 9)",
 )
 
 ALLOWED_ORIGINS = [
@@ -188,6 +195,9 @@ PROCESSED_POLICY_STATE_AFTER: dict[int, PolicyState] = {}
 # Iteration 7/8 Candidate Evaluation Arena & Gate Object caches
 PROCESSED_CANDIDATE_ARENA: dict[int, dict[str, Any]] = {}
 PROCESSED_GATE_OBJECTS: dict[int, QualityGateResult] = {}
+
+# Iteration 9 Demonstration Scenario run cache (cleared on /api/batches/reset)
+SCENARIO_RUN_CACHE: dict[str, ScenarioRunResult] = {}
 
 
 def serialize_policy_with_config(
@@ -1413,9 +1423,139 @@ def run_post_deployment_health_check(
     }
 
 
+@app.get("/api/scenarios")
+def get_available_scenarios() -> dict[str, Any]:
+    """List pre-packaged Iteration 9 demonstration scenarios and any cached execution summaries."""
+    catalog = list_scenarios()
+    for entry in catalog:
+        sid = entry["scenario_id"]
+        cached = SCENARIO_RUN_CACHE.get(sid)
+        entry["has_run"] = cached is not None
+        entry["last_economic_ledger"] = (
+            cached.economic_ledger.to_dict() if cached is not None else None
+        )
+    return {
+        "scenarios": catalog,
+        "executed_count": len(SCENARIO_RUN_CACHE),
+        "cumulative_economic_ledger": aggregate_economic_ledgers(
+            list(SCENARIO_RUN_CACHE.values())
+        ).to_dict(),
+    }
+
+
+@app.get("/api/scenarios/ledger")
+def get_scenario_economic_ledger() -> dict[str, Any]:
+    """Return cumulative Naive vs. SmartRetrain economic savings ledger across executed scenarios."""
+    executed_runs = list(SCENARIO_RUN_CACHE.values())
+    return {
+        "executed_scenarios": [r.definition.scenario_id.value for r in executed_runs],
+        "executed_count": len(executed_runs),
+        "cumulative_economic_ledger": aggregate_economic_ledgers(executed_runs).to_dict(),
+        "per_scenario_ledgers": {
+            sid: res.economic_ledger.to_dict() for sid, res in SCENARIO_RUN_CACHE.items()
+        },
+    }
+
+
+@app.post("/api/scenarios/{scenario_id}/run")
+def execute_demonstration_scenario(
+    scenario_id: str,
+    evaluate_candidate: bool = False,
+    min_consecutive_degraded: Optional[int] = None,
+    cooldown_batches: Optional[int] = None,
+    min_labeled_samples: Optional[int] = None,
+    max_retrain_cost_usd: Optional[float] = None,
+    decay_threshold: Optional[float] = None,
+    psi_threshold: Optional[float] = None,
+) -> dict[str, Any]:
+    """Execute a reproducible 6-batch demonstration scenario against persisted Champion v1."""
+    model_path = get_configured_model_path()
+    if not model_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Champion baseline model not found at {model_path}. Train baseline model first.",
+        )
+
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
+        )
+
+    try:
+        policy_cfg = PolicyConfig(
+            decay_threshold=(
+                decay_threshold if decay_threshold is not None else DEFAULT_DECAY_THRESHOLD
+            ),
+            drift_psi_threshold=(
+                psi_threshold if psi_threshold is not None else DEFAULT_DRIFT_PSI_THRESHOLD
+            ),
+            stable_psi_threshold=DEFAULT_STABLE_PSI_THRESHOLD,
+        )
+        cost_cfg = CostAwarePolicyConfig(
+            min_consecutive_degraded=(
+                min_consecutive_degraded
+                if min_consecutive_degraded is not None
+                else DEFAULT_MIN_CONSECUTIVE_DEGRADED
+            ),
+            cooldown_batches=(
+                cooldown_batches
+                if cooldown_batches is not None
+                else DEFAULT_COOLDOWN_BATCHES
+            ),
+            min_labeled_samples=(
+                min_labeled_samples
+                if min_labeled_samples is not None
+                else DEFAULT_MIN_LABELED_SAMPLES
+            ),
+            max_retrain_cost_usd=max_retrain_cost_usd,
+        )
+    except PolicyGateError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    try:
+        run_res = run_scenario(
+            scenario_id=scenario_id,
+            dataset_path=SAMPLE_PATH,
+            model_path=model_path,
+            baseline_f1=DEFAULT_BASELINE_F1,
+            policy_config=policy_cfg,
+            cost_config=cost_cfg,
+            scaling_model=CALIBRATED_SCALING_MODEL,
+            evaluate_candidate=evaluate_candidate,
+        )
+    except ScenarioManagerError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Scenario execution failed: {e}",
+        )
+
+    SCENARIO_RUN_CACHE[run_res.definition.scenario_id.value] = run_res
+    cumulative_ledger = aggregate_economic_ledgers(list(SCENARIO_RUN_CACHE.values()))
+
+    return {
+        "success": True,
+        "message": (
+            f"Completed scenario '{run_res.definition.title}': SmartRetrain avoided "
+            f"{run_res.economic_ledger.retrains_avoided}/{run_res.economic_ledger.naive_retrains} "
+            f"retrains ({run_res.economic_ledger.retrain_reduction_pct:.1f}% reduction)."
+        ),
+        "run": run_res.to_dict(),
+        "cumulative_economic_ledger": cumulative_ledger.to_dict(),
+    }
+
+
 @app.post("/api/batches/reset")
 def reset_batch_simulation() -> dict[str, Any]:
-    """Reset the in-memory batch simulation stream, Iteration 6 ledger, and Iteration 7 arena state."""
+    """Reset the in-memory batch simulation stream, Iteration 6 ledger, Iteration 7 arena, and Iteration 9 scenario caches."""
     PROCESSED_BATCHES.clear()
     PROCESSED_DRIFT.clear()
     PROCESSED_PERFORMANCE.clear()
@@ -1428,6 +1568,7 @@ def reset_batch_simulation() -> dict[str, Any]:
     PROCESSED_POLICY_STATE_AFTER.clear()
     PROCESSED_CANDIDATE_ARENA.clear()
     PROCESSED_GATE_OBJECTS.clear()
+    SCENARIO_RUN_CACHE.clear()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",

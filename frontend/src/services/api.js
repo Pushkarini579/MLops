@@ -230,6 +230,45 @@ export async function runPostDeploymentHealthCheck(observedF1, autoRollback = fa
   return data;
 }
 
+export async function getScenarios() {
+  const res = await fetch(`${API_BASE}/scenarios`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to fetch scenarios (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function runScenarioSimulation(scenarioId, options = {}) {
+  const params = new URLSearchParams();
+  if (options && typeof options === 'object') {
+    Object.entries(options).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '') {
+        params.append(key, String(value));
+      }
+    });
+  }
+  const qs = params.toString();
+  const url = qs
+    ? `${API_BASE}/scenarios/${encodeURIComponent(scenarioId)}/run?${qs}`
+    : `${API_BASE}/scenarios/${encodeURIComponent(scenarioId)}/run`;
+  const res = await fetch(url, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `Scenario '${scenarioId}' execution failed`);
+  }
+  return data;
+}
+
+export async function getScenarioEconomicLedger() {
+  const res = await fetch(`${API_BASE}/scenarios/ledger`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to fetch economic savings ledger (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function resetBatches() {
   const res = await fetch(`${API_BASE}/batches/reset`, {
     method: 'POST',

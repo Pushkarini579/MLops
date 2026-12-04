@@ -23,6 +23,7 @@ import {
   Cpu,
   Award,
   GitBranch,
+  Layers,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
 import {
@@ -33,6 +34,8 @@ import {
   promoteRegistryCandidate,
   rollbackRegistryChampion,
   runPostDeploymentHealthCheck,
+  getScenarios,
+  runScenarioSimulation,
 } from '../services/api';
 
 /**
@@ -342,6 +345,14 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
   const [minF1Improvement, setMinF1Improvement] = useState(0.03);
   const [minRecallFloor, setMinRecallFloor] = useState(0.75);
 
+  // Iteration 9 Demonstration Scenario Suite & Cumulative Economic Savings Ledger
+  const [scenarioCatalog, setScenarioCatalog] = useState([]);
+  const [selectedScenarioId, setSelectedScenarioId] = useState('gradual_drift');
+  const [evaluateScenarioCandidate, setEvaluateScenarioCandidate] = useState(true);
+  const [runningScenario, setRunningScenario] = useState(false);
+  const [activeScenarioRun, setActiveScenarioRun] = useState(null);
+  const [cumulativeEconomicLedger, setCumulativeEconomicLedger] = useState(null);
+
   const buildPolicyQueryOptions = () => {
     if (!costAwareEnabled) {
       return { cost_aware: false };
@@ -371,8 +382,15 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
         setLoading(true);
       }
       setError(null);
-      const data = await getBatchesSummary();
+      const [data, scenarioData] = await Promise.all([
+        getBatchesSummary(),
+        getScenarios().catch(() => null),
+      ]);
       setSummary(data);
+      if (scenarioData) {
+        setScenarioCatalog(scenarioData.scenarios || []);
+        setCumulativeEconomicLedger(scenarioData.cumulative_economic_ledger || null);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -529,15 +547,54 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
     }
   }
 
+  async function handleRunScenario(scenarioIdOverride = null) {
+    if (runningScenario || processing) return;
+    const targetId = scenarioIdOverride || selectedScenarioId;
+    setRunningScenario(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const opts = {
+        evaluate_candidate: evaluateScenarioCandidate,
+        min_consecutive_degraded: Number(minConsecutiveDegraded),
+        cooldown_batches: Number(cooldownBatches),
+        min_labeled_samples: Number(minLabeledSamples),
+      };
+      if (maxRetrainCostUsd !== '' && !Number.isNaN(Number(maxRetrainCostUsd))) {
+        opts.max_retrain_cost_usd = Number(maxRetrainCostUsd);
+      }
+      const res = await runScenarioSimulation(targetId, opts);
+      setActiveScenarioRun(res.run);
+      setCumulativeEconomicLedger(res.cumulative_economic_ledger);
+      const updatedCatalog = await getScenarios().catch(() => null);
+      if (updatedCatalog) {
+        setScenarioCatalog(updatedCatalog.scenarios || []);
+      }
+      setActionMessage(`Scenario Suite: ${res.message}`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRunningScenario(false);
+    }
+  }
+
   async function handleReset() {
     if (processing) return;
     try {
       setProcessing(true);
       setError(null);
       await resetBatches();
-      setActionMessage('Batch simulation stream and cost-aware ledger have been reset. Ready to evaluate from Batch 1.');
-      const updatedSummary = await getBatchesSummary();
+      setActiveScenarioRun(null);
+      setActionMessage('Batch simulation stream, cost-aware ledger, and scenario savings cache have been reset.');
+      const [updatedSummary, updatedScenarios] = await Promise.all([
+        getBatchesSummary(),
+        getScenarios().catch(() => null),
+      ]);
       setSummary(updatedSummary);
+      if (updatedScenarios) {
+        setScenarioCatalog(updatedScenarios.scenarios || []);
+        setCumulativeEconomicLedger(updatedScenarios.cumulative_economic_ledger || null);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -2497,6 +2554,291 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
           )}
         </div>
       )}
+
+      {/* Iteration 9: Demonstration Scenario Suite & Cumulative Economic Savings Ledger */}
+      <div className="neu-card rounded-3xl p-6 space-y-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-[#E2EAF4] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[#E6F8F0] text-[#20B981]">
+              <Layers className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-bold text-[#14213D]">
+                  Demonstration Scenario Suite &amp; Cumulative Economic Savings Ledger
+                </h2>
+                <span className="rounded-full bg-[#E6F8F0] px-2.5 py-0.5 text-[10px] font-bold text-[#20B981]">
+                  Iteration 9
+                </span>
+              </div>
+              <p className="text-xs text-[#526581]">
+                Reproducible 6-batch scenarios benchmarking Naive Fixed-Schedule retraining vs. SmartRetrain cost-aware governance on Champion v1
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-[#526581] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={evaluateScenarioCandidate}
+                onChange={(e) => setEvaluateScenarioCandidate(e.target.checked)}
+                className="rounded border-[#CBD5E1] text-[#2878E5] focus:ring-[#2878E5]"
+              />
+              <span>Run Live Quality Gate on Approval</span>
+            </label>
+            <button
+              onClick={() => handleRunScenario()}
+              disabled={runningScenario || processing || !modelReady}
+              className="inline-flex items-center gap-2 rounded-2xl bg-[#20B981] px-4 py-2.5 text-xs font-bold text-white shadow-md shadow-[#20B981]/25 transition-all hover:bg-[#199D6C] active:scale-95 disabled:opacity-50 cursor-pointer"
+            >
+              {runningScenario ? (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  <span>Running Scenario...</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5 fill-white" />
+                  <span>Run Selected Scenario</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Scenario Selector Cards */}
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {(scenarioCatalog.length > 0
+            ? scenarioCatalog
+            : [
+                {
+                  scenario_id: 'stable',
+                  title: 'Stable Operations',
+                  subtitle: 'In-Distribution Baseline — Zero Unnecessary Retrains',
+                  description:
+                    'Six clean 5-day chronological batches with low feature drift (PSI < 0.10) and healthy F1.',
+                },
+                {
+                  scenario_id: 'gradual_drift',
+                  title: 'Gradual Drift & Cooldown Governance',
+                  subtitle: 'Progressive Covariate Shift + Real Post-Reference Decay',
+                  description:
+                    'Demonstrates persistence watchlist (WAIT -> APPROVE) followed by 3-batch cooldown suppression.',
+                },
+                {
+                  scenario_id: 'abrupt_shock',
+                  title: 'Abrupt Market Shock & Candidate Recovery',
+                  subtitle: 'Sudden Regime Shift + Dual-Validation Quality Gate',
+                  description:
+                    'Two stable batches followed by sudden concept shock, persistence approval, and Candidate v2 recovery.',
+                },
+              ]
+          ).map((scen) => {
+            const isSelected = selectedScenarioId === scen.scenario_id;
+            return (
+              <button
+                key={scen.scenario_id}
+                type="button"
+                onClick={() => setSelectedScenarioId(scen.scenario_id)}
+                className={`text-left rounded-2xl p-4 border transition-all cursor-pointer ${
+                  isSelected
+                    ? 'bg-[#EEF5FF] border-[#2878E5] shadow-sm'
+                    : 'bg-white border-[#DFE7F1] hover:border-[#93C5FD]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#14213D]">{scen.title}</span>
+                  {scen.has_run && (
+                    <span className="rounded-full bg-[#E6F8F0] px-2 py-0.5 text-[10px] font-bold text-[#20B981]">
+                      Ran ({scen.last_economic_ledger?.retrain_reduction_pct?.toFixed(0)}% saved)
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] font-semibold text-[#2878E5]">{scen.subtitle}</p>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-[#526581]">
+                  {scen.description}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Cumulative Economic Savings Ledger Summary */}
+        {cumulativeEconomicLedger && cumulativeEconomicLedger.total_batches > 0 && (
+          <div className="rounded-2xl bg-[#F4F9F7] border border-[#20B981]/30 p-4 space-y-3">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#14213D]">
+                <DollarSign className="h-4 w-4 text-[#20B981]" />
+                <span>Cumulative Economic Savings Ledger (All Executed Scenarios)</span>
+              </div>
+              <span className="text-[11px] font-semibold text-[#20B981]">
+                {cumulativeEconomicLedger.retrain_reduction_pct.toFixed(1)}% Retrain Reduction vs. Naive Fixed-Schedule
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+              <div className="rounded-xl bg-white p-3 border border-[#DFE7F1]">
+                <span className="text-[11px] text-[#7A8B9E] block">Retrains Avoided</span>
+                <span className="text-lg font-bold text-[#20B981] tabular-nums">
+                  {cumulativeEconomicLedger.retrains_avoided} / {cumulativeEconomicLedger.naive_retrains}
+                </span>
+                <span className="block text-[10px] text-[#526581]">
+                  SmartRetrain ran {cumulativeEconomicLedger.smart_retrains}
+                </span>
+              </div>
+              <div className="rounded-xl bg-white p-3 border border-[#DFE7F1]">
+                <span className="text-[11px] text-[#7A8B9E] block">Compute Time Saved</span>
+                <span className="text-lg font-bold text-[#14213D] tabular-nums">
+                  {cumulativeEconomicLedger.compute_seconds_saved.toFixed(2)}s
+                </span>
+                <span className="block text-[10px] text-[#526581]">
+                  Spent {cumulativeEconomicLedger.smart_compute_seconds_spent.toFixed(2)}s vs. Naive {cumulativeEconomicLedger.naive_compute_seconds.toFixed(2)}s
+                </span>
+              </div>
+              <div className="rounded-xl bg-white p-3 border border-[#DFE7F1]">
+                <span className="text-[11px] text-[#7A8B9E] block">Proxy USD Saved</span>
+                <span className="text-lg font-bold text-[#20B981] tabular-nums">
+                  {cumulativeEconomicLedger.formatted_cost_usd_saved}
+                </span>
+                <span className="block text-[10px] text-[#526581]">
+                  AWS c5.xlarge ($0.170/hr) proxy
+                </span>
+              </div>
+              <div className="rounded-xl bg-white p-3 border border-[#DFE7F1]">
+                <span className="text-[11px] text-[#7A8B9E] block">Governance Decisions</span>
+                <span className="text-xs font-bold text-[#14213D] tabular-nums block mt-1">
+                  SKIP: {cumulativeEconomicLedger.action_counts?.SKIP ?? 0} · WAIT: {cumulativeEconomicLedger.action_counts?.WAIT ?? 0} · RETRAIN: {cumulativeEconomicLedger.action_counts?.APPROVE_RETRAINING ?? 0}
+                </span>
+                <span className="block text-[10px] text-[#526581] mt-0.5">
+                  Across {cumulativeEconomicLedger.total_batches} evaluated batches
+                </span>
+              </div>
+            </div>
+            <p className="text-[10px] text-[#526581]">
+              {cumulativeEconomicLedger.comparison_note}
+            </p>
+          </div>
+        )}
+
+        {/* Active Scenario 6-Batch Timeline & Candidate Verdict */}
+        {activeScenarioRun && (
+          <div className="space-y-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  Scenario Telemetry: {activeScenarioRun.scenario.title}
+                </h3>
+                <p className="text-[11px] text-[#526581]">
+                  {activeScenarioRun.scenario.expected_governance_behavior}
+                </p>
+              </div>
+              <span className="rounded-full bg-[#EEF3F8] px-3 py-1 text-[11px] font-bold text-[#14213D]">
+                Scenario Savings: {activeScenarioRun.economic_ledger.retrains_avoided}/{activeScenarioRun.economic_ledger.naive_retrains} avoided ({activeScenarioRun.economic_ledger.retrain_reduction_pct.toFixed(1)}%) · {activeScenarioRun.economic_ledger.compute_seconds_saved.toFixed(2)}s saved
+              </span>
+            </div>
+
+            {activeScenarioRun.candidate_gate_verdict && (
+              <div
+                className={`rounded-2xl p-4 border text-xs ${
+                  activeScenarioRun.candidate_gate_verdict.quality_gate.decision === 'PROMOTED'
+                    ? 'bg-[#E6F8F0] border-[#20B981]/40 text-[#0F5132]'
+                    : 'bg-[#FEF4E6] border-[#F59E0B]/40 text-[#92400E]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    <Award className="h-4 w-4" />
+                    <span>
+                      Live Candidate Quality Gate (Triggered on Batch{' '}
+                      {activeScenarioRun.candidate_gate_verdict.triggered_at_batch_id}):{' '}
+                      {activeScenarioRun.candidate_gate_verdict.quality_gate.decision}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px]">
+                    Champion F1: {activeScenarioRun.candidate_gate_verdict.quality_gate.champion_metrics.f1.toFixed(4)} → Candidate F1:{' '}
+                    {activeScenarioRun.candidate_gate_verdict.quality_gate.candidate_metrics.f1.toFixed(4)} (ΔF1:{' '}
+                    {activeScenarioRun.candidate_gate_verdict.quality_gate.deltas.f1_delta >= 0 ? '+' : ''}
+                    {activeScenarioRun.candidate_gate_verdict.quality_gate.deltas.f1_delta.toFixed(4)}, Recall:{' '}
+                    {activeScenarioRun.candidate_gate_verdict.quality_gate.candidate_metrics.recall.toFixed(4)})
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px]">
+                  {activeScenarioRun.candidate_gate_verdict.quality_gate.reason}
+                </p>
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs min-w-[920px]">
+                <thead>
+                  <tr className="border-b border-[#DFE7F1] text-[11px] font-bold uppercase tracking-wider text-[#7A8B9E]">
+                    <th className="pb-2.5 pr-3">Batch</th>
+                    <th className="pb-2.5 pr-3">Window</th>
+                    <th className="pb-2.5 pr-3 text-right">Max PSI</th>
+                    <th className="pb-2.5 pr-3 text-right">F1 (ΔF1)</th>
+                    <th className="pb-2.5 pr-3 text-center">Persistence</th>
+                    <th className="pb-2.5 pr-3 text-center">Cooldown</th>
+                    <th className="pb-2.5 pr-3 text-center">SmartRetrain Policy</th>
+                    <th className="pb-2.5 pr-3">Rule Key</th>
+                    <th className="pb-2.5 text-right">Compute Saved</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EEF3F8]">
+                  {activeScenarioRun.batches.map((b) => (
+                    <tr key={b.batch_id}>
+                      <td className="py-2.5 pr-3 font-bold text-[#14213D]">
+                        B{b.batch_id}: {b.batch_label}
+                      </td>
+                      <td className="py-2.5 pr-3 text-[#526581] tabular-nums">
+                        {b.date_start} → {b.date_end}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right tabular-nums font-semibold text-[#14213D]">
+                        {b.max_psi.toFixed(4)}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right tabular-nums">
+                        <span className="font-bold text-[#14213D]">{b.f1 !== null ? b.f1.toFixed(4) : 'N/A'}</span>{' '}
+                        <span className={b.f1_delta > 0.15 ? 'text-[#F16B7A] font-semibold' : 'text-[#20B981]'}>
+                          ({formatDeltaF1(b.f1_delta)})
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-center tabular-nums text-[#526581]">
+                        {b.persistence_streak_before} → {b.persistence_streak_after}
+                      </td>
+                      <td className="py-2.5 pr-3 text-center tabular-nums text-[#526581]">
+                        {b.cooldown_remaining_before} → {b.cooldown_remaining_after}
+                      </td>
+                      <td className="py-2.5 pr-3 text-center">
+                        <span
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                            b.policy_action === 'APPROVE_RETRAINING'
+                              ? 'bg-[#FDECEE] text-[#F16B7A]'
+                              : b.policy_action === 'WAIT'
+                              ? 'bg-[#FEF4E6] text-[#D97706]'
+                              : 'bg-[#E6F8F0] text-[#20B981]'
+                          }`}
+                        >
+                          {b.policy_action}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[10px] text-[#526581]">
+                        {b.policy_rule_key}
+                      </td>
+                      <td className="py-2.5 text-right tabular-nums font-semibold text-[#20B981]">
+                        {b.smart_retrain_triggered ? (
+                          <span className="text-[#F16B7A]">Spent {b.smart_compute_seconds_spent.toFixed(2)}s</span>
+                        ) : (
+                          <span>+{b.compute_seconds_saved.toFixed(2)}s</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
