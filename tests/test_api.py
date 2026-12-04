@@ -1462,3 +1462,107 @@ def test_api_reset_atomically_clears_cost_ledger(isolate_model_path: Path):
     assert ledger_after["approved_retrains"] == 0
     assert ledger_after["current_state"]["consecutive_degraded_batches"] == 0
     assert ledger_after["current_state"]["cumulative_new_labeled_samples"] == 0
+
+
+# =============================================================================
+# Iteration 7 — Stage 7C: Candidate Training & Quality Gate Arena API Tests
+# =============================================================================
+
+
+def test_api_candidate_evaluate_blocked_without_policy_approval(isolate_model_path: Path):
+    """Verify POST /api/candidate/evaluate rejects when no batch or policy is WAIT/SKIP."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # No batches processed -> 400
+    res_empty = client.post("/api/candidate/evaluate")
+    assert res_empty.status_code == 400
+    assert "No batches have been evaluated" in res_empty.json()["detail"]
+
+    # Process Batch 1 under cost_aware=true -> WAIT (TRANSIENT_DEGRADATION_WATCHLIST)
+    res_b1 = client.post("/api/batches/1/predict?cost_aware=true")
+    assert res_b1.status_code == 200
+    assert res_b1.json()["policy"]["action"] == "WAIT"
+
+    # Candidate evaluation must be blocked because Batch 1 policy is WAIT, not APPROVE_RETRAINING
+    res_blocked = client.post("/api/candidate/evaluate?batch_id=1")
+    assert res_blocked.status_code == 400
+    assert "Candidate training blocked" in res_blocked.json()["detail"]
+
+
+def test_api_candidate_evaluate_query_validation_errors():
+    """Verify invalid quality gate thresholds return HTTP 400."""
+    client.post("/api/batches/reset")
+    for q in [
+        "min_f1_improvement=-0.05",
+        "min_f1_improvement=nan",
+        "min_recall_floor=-0.1",
+        "min_recall_floor=1.2",
+        "min_recall_floor=inf",
+    ]:
+        res = client.post(f"/api/candidate/evaluate?{q}")
+        assert res.status_code == 400, f"Expected 400 for {q}, got {res.status_code}"
+
+
+def test_api_candidate_evaluate_runs_on_approved_batch_and_preserves_champion(
+    isolate_model_path: Path, tmp_path: Path
+):
+    """Verify policy-approved Batch 2 trains isolated candidate, runs quality gate, and preserves champion."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    import hashlib
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    champ_sha_before = hashlib.sha256(isolate_model_path.read_bytes()).hexdigest()
+    isolated_cand = tmp_path / "candidate_v2.joblib"
+    old_cand_env = os.environ.get("SMARTRETRAIN_CANDIDATE_PATH")
+    os.environ["SMARTRETRAIN_CANDIDATE_PATH"] = str(isolated_cand)
+
+    try:
+        client.post("/api/batches/reset")
+        assert client.post("/api/batches/1/predict?cost_aware=true").status_code == 200
+        res_b2 = client.post("/api/batches/2/predict?cost_aware=true")
+        assert res_b2.status_code == 200
+        assert res_b2.json()["policy"]["action"] == "APPROVE_RETRAINING"
+
+        res_eval = client.post("/api/candidate/evaluate?batch_id=2")
+        assert res_eval.status_code == 200
+        body = res_eval.json()
+        assert body["success"] is True
+        assert body["batch_id"] == 2
+        assert body["decision"] in ("PROMOTED", "REJECTED")
+
+        gate = body["arena"]["gate_result"]
+        assert gate["champion_metrics"]["validation_rows"] == 8325
+        assert gate["candidate_metrics"]["validation_rows"] == 8325
+        assert gate["training_profile"]["duration_seconds"] > 0.0
+        assert gate["training_cost_estimate"]["is_proxy"] is True
+        assert isolated_cand.is_file()
+
+        # Champion artifact on disk MUST remain bit-for-bit identical
+        assert hashlib.sha256(isolate_model_path.read_bytes()).hexdigest() == champ_sha_before
+
+        # Status and summary endpoints reflect arena evaluation
+        st = client.get("/api/candidate/status").json()
+        assert st["has_evaluation"] is True
+        assert st["candidate_artifact_exists"] is True
+        assert st["latest_evaluation"]["batch_id"] == 2
+
+        summary = client.get("/api/batches/summary").json()
+        assert summary["batches"][1]["candidate_arena"] is not None
+        assert summary["latest_candidate_evaluation"]["batch_id"] == 2
+
+        # Reset clears arena evaluation state cleanly
+        assert client.post("/api/batches/reset").status_code == 200
+        st_after = client.get("/api/candidate/status").json()
+        assert st_after["has_evaluation"] is False
+        assert st_after["latest_evaluation"] is None
+    finally:
+        if old_cand_env is not None:
+            os.environ["SMARTRETRAIN_CANDIDATE_PATH"] = old_cand_env
+        else:
+            os.environ.pop("SMARTRETRAIN_CANDIDATE_PATH", None)

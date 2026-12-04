@@ -78,11 +78,20 @@ from src.cost_engine.pricing_proxy import (
     estimate_cost_for_rows,
     format_proxy_cost_usd,
 )
+from src.model_engine.quality_gate import (
+    DEFAULT_MIN_F1_IMPROVEMENT,
+    DEFAULT_MIN_RECALL_FLOOR,
+    QualityGateConfig,
+    QualityGateError,
+    train_and_gate_candidate,
+)
 from src.model_engine.trainer import (
+    DEFAULT_CANDIDATE_MODEL_PATH,
     DEFAULT_DATE_COLUMN,
     DEFAULT_FEATURE_COLUMNS,
     DEFAULT_MODEL_PATH,
     DEFAULT_TARGET_COLUMN,
+    CandidateTrainingError,
     DataSplitError,
     ModelEngineError,
     ModelTrainingError,
@@ -106,7 +115,7 @@ CALIBRATED_SCALING_MODEL = RuntimeScalingModel(
 app = FastAPI(
     title="SmartRetrain API",
     version="1.0.0",
-    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 6)",
+    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 7)",
 )
 
 ALLOWED_ORIGINS = [
@@ -129,6 +138,11 @@ def get_configured_model_path() -> Path:
     return Path(os.environ.get("SMARTRETRAIN_MODEL_PATH", DEFAULT_MODEL_PATH))
 
 
+def get_configured_candidate_path() -> Path:
+    """Resolve isolated candidate artifact path, allowing test isolation override."""
+    return Path(os.environ.get("SMARTRETRAIN_CANDIDATE_PATH", DEFAULT_CANDIDATE_MODEL_PATH))
+
+
 # In-memory batch execution storage (batch_id -> BatchPredictionResult)
 # Preserves chronological batch inference states in memory without requiring a database.
 PROCESSED_BATCHES: dict[int, BatchPredictionResult] = {}
@@ -143,6 +157,9 @@ PROCESSED_COST_ESTIMATE: dict[int, ComputeCostEstimate] = {}
 PROCESSED_LABELED_COUNTS: dict[int, int] = {}
 PROCESSED_POLICY_STATE_BEFORE: dict[int, PolicyState] = {}
 PROCESSED_POLICY_STATE_AFTER: dict[int, PolicyState] = {}
+
+# Iteration 7 Candidate Evaluation Arena cache (batch_id -> evaluation payload)
+PROCESSED_CANDIDATE_ARENA: dict[int, dict[str, Any]] = {}
 
 
 def serialize_policy_with_config(
@@ -704,11 +721,21 @@ def get_batches_summary() -> dict[str, Any]:
                     if is_processed and b_id in PROCESSED_COST_ESTIMATE
                     else None
                 ),
+                "candidate_arena": (
+                    PROCESSED_CANDIDATE_ARENA.get(b_id)
+                    if is_processed
+                    else None
+                ),
             }
             batch_list.append(b_dict)
 
         model_path = get_configured_model_path()
         model_ready = model_path.is_file()
+        latest_arena = (
+            PROCESSED_CANDIDATE_ARENA[max(PROCESSED_CANDIDATE_ARENA.keys())]
+            if PROCESSED_CANDIDATE_ARENA
+            else None
+        )
 
         return {
             "dataset_source": "Development Sample (FreshRetailNet-50K)",
@@ -720,6 +747,7 @@ def get_batches_summary() -> dict[str, Any]:
             "next_batch_id": next_batch_id,
             "model_ready": model_ready,
             "cost_ledger": build_cost_ledger_summary(reference_row_count=len(ref_df)),
+            "latest_candidate_evaluation": latest_arena,
         }
     except (TemporalValidationError, BatchGenerationError) as e:
         raise HTTPException(
@@ -1071,9 +1099,160 @@ def predict_batch(
     }
 
 
+@app.get("/api/candidate/status")
+def get_candidate_status() -> dict[str, Any]:
+    """Inspect isolated candidate model artifact and latest Candidate Evaluation Arena verdict."""
+    candidate_path = get_configured_candidate_path()
+    latest = (
+        PROCESSED_CANDIDATE_ARENA[max(PROCESSED_CANDIDATE_ARENA.keys())]
+        if PROCESSED_CANDIDATE_ARENA
+        else None
+    )
+    return {
+        "has_evaluation": latest is not None,
+        "candidate_artifact_exists": candidate_path.is_file(),
+        "candidate_path": str(candidate_path),
+        "latest_evaluation": latest,
+        "evaluations_by_batch": PROCESSED_CANDIDATE_ARENA,
+    }
+
+
+@app.post("/api/candidate/evaluate")
+def evaluate_candidate_arena(
+    batch_id: Optional[int] = None,
+    min_f1_improvement: float = DEFAULT_MIN_F1_IMPROVEMENT,
+    min_recall_floor: float = DEFAULT_MIN_RECALL_FLOOR,
+) -> dict[str, Any]:
+    """Train isolated Candidate v2 on accumulated data and run dual-validation Quality Gate.
+
+    Strictly gated on policy approval (APPROVE_RETRAINING). Evaluates Champion v1 vs.
+    Candidate v2 on the identical held-out 15-day chronological validation split, captures
+    actual training runtime/RAM + AWS c5.xlarge proxy cost, and NEVER overwrites Champion v1.
+    """
+    # Validate quality gate thresholds before execution
+    if not math.isfinite(min_f1_improvement) or min_f1_improvement < 0.0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"min_f1_improvement must be a non-negative finite number, got {min_f1_improvement}.",
+        )
+    if not math.isfinite(min_recall_floor) or min_recall_floor < 0.0 or min_recall_floor > 1.0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"min_recall_floor must be a finite number in [0.0, 1.0], got {min_recall_floor}.",
+        )
+
+    if not PROCESSED_POLICY:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No batches have been evaluated yet. Process a batch and obtain APPROVE_RETRAINING before candidate training.",
+        )
+
+    target_batch_id = batch_id if batch_id is not None else max(PROCESSED_POLICY.keys())
+    if target_batch_id not in PROCESSED_POLICY:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch {target_batch_id} has not been evaluated yet.",
+        )
+
+    policy_decision = PROCESSED_POLICY[target_batch_id]
+    if not policy_decision.is_retraining_approved:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Candidate training blocked: Batch {target_batch_id} policy action is "
+                f"{policy_decision.action.value} ({policy_decision.rule_key.value}). "
+                f"Candidate training executes only when policy approves retraining (APPROVE_RETRAINING)."
+            ),
+        )
+
+    champion_path = get_configured_model_path()
+    if not champion_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Champion baseline model not found at {champion_path}.",
+        )
+
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
+        )
+
+    try:
+        champion_model = load_trained_model(champion_path)
+        df = pd.read_csv(SAMPLE_PATH)
+        ref_df, batches = generate_chronological_batches(df)
+
+        accumulated_parts = [ref_df] + [
+            b.df for b in batches if b.metadata.batch_id <= target_batch_id
+        ]
+        accumulated_df = pd.concat(accumulated_parts, ignore_index=True)
+
+        # Hold out the latest 15 calendar days as the identical unseen validation split
+        total_dates = int(accumulated_df[DEFAULT_DATE_COLUMN].nunique())
+        held_out_days = min(15, max(1, total_dates // 5))
+        val_ratio = held_out_days / float(total_dates)
+
+        gate_config = QualityGateConfig(
+            min_f1_improvement=min_f1_improvement,
+            min_recall_floor=min_recall_floor,
+        )
+        candidate_path = get_configured_candidate_path()
+
+        train_result, gate_result = train_and_gate_candidate(
+            accumulated_df=accumulated_df,
+            champion_model=champion_model,
+            policy_decision=policy_decision,
+            candidate_output_path=candidate_path,
+            champion_path=champion_path,
+            gate_config=gate_config,
+            val_ratio=val_ratio,
+            random_state=42,
+            n_estimators=100,
+            validate_input=True,
+        )
+    except (QualityGateError, CandidateTrainingError, DataSplitError, ModelTrainingError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Candidate quality gate failed: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected error during candidate training and evaluation: {e}",
+        )
+
+    arena_payload: dict[str, Any] = {
+        "batch_id": target_batch_id,
+        "gate_result": gate_result.to_dict(),
+        "candidate_training": {
+            "train_row_count": train_result.train_row_count,
+            "val_row_count": train_result.val_row_count,
+            "train_dates": list(train_result.train_dates),
+            "val_dates": list(train_result.val_dates),
+            "model_path": str(train_result.model_path),
+            "profile": train_result.profile.to_dict(),
+        },
+        "policy_trigger": {
+            "action": policy_decision.action.value,
+            "rule_key": policy_decision.rule_key.value,
+        },
+    }
+    PROCESSED_CANDIDATE_ARENA[target_batch_id] = arena_payload
+
+    return {
+        "success": True,
+        "batch_id": target_batch_id,
+        "decision": gate_result.decision.value,
+        "reason_key": gate_result.reason_key.value,
+        "message": gate_result.reason,
+        "arena": arena_payload,
+    }
+
+
 @app.post("/api/batches/reset")
 def reset_batch_simulation() -> dict[str, Any]:
-    """Reset the in-memory batch simulation stream and Iteration 6 cost-aware ledger state."""
+    """Reset the in-memory batch simulation stream, Iteration 6 ledger, and Iteration 7 arena state."""
     PROCESSED_BATCHES.clear()
     PROCESSED_DRIFT.clear()
     PROCESSED_PERFORMANCE.clear()
@@ -1084,6 +1263,7 @@ def reset_batch_simulation() -> dict[str, Any]:
     PROCESSED_LABELED_COUNTS.clear()
     PROCESSED_POLICY_STATE_BEFORE.clear()
     PROCESSED_POLICY_STATE_AFTER.clear()
+    PROCESSED_CANDIDATE_ARENA.clear()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",

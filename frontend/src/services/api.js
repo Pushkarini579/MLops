@@ -143,6 +143,39 @@ export async function predictBatch(batchId, options = {}) {
   return data;
 }
 
+export async function getCandidateStatus() {
+  const res = await fetch(`${API_BASE}/candidate/status`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to fetch candidate status (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function evaluateCandidateArena(options = {}) {
+  const params = new URLSearchParams();
+  if (options && typeof options === 'object') {
+    Object.entries(options).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '') {
+        params.append(key, String(value));
+      }
+    });
+  }
+  const queryString = params.toString();
+  const url = queryString
+    ? `${API_BASE}/candidate/evaluate?${queryString}`
+    : `${API_BASE}/candidate/evaluate`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || 'Candidate training and quality gate evaluation failed');
+  }
+  return data;
+}
+
 export async function resetBatches() {
   const res = await fetch(`${API_BASE}/batches/reset`, {
     method: 'POST',

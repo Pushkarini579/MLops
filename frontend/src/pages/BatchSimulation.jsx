@@ -21,9 +21,10 @@ import {
   DollarSign,
   Sliders,
   Cpu,
+  Award,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
-import { getBatchesSummary, predictBatch, resetBatches } from '../services/api';
+import { getBatchesSummary, predictBatch, resetBatches, evaluateCandidateArena } from '../services/api';
 
 /**
  * Resolves visual styling configuration for backend drift status enums.
@@ -327,6 +328,11 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
   const [minLabeledSamples, setMinLabeledSamples] = useState(500);
   const [maxRetrainCostUsd, setMaxRetrainCostUsd] = useState('');
 
+  // Iteration 7 Candidate Evaluation Arena Controls
+  const [evaluatingCandidateBatchId, setEvaluatingCandidateBatchId] = useState(null);
+  const [minF1Improvement, setMinF1Improvement] = useState(0.03);
+  const [minRecallFloor, setMinRecallFloor] = useState(0.75);
+
   const buildPolicyQueryOptions = () => {
     if (!costAwareEnabled) {
       return { cost_aware: false };
@@ -439,6 +445,27 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
       setError(err.message);
     } finally {
       setProcessing(false);
+    }
+  }
+
+  async function handleRunCandidateArena(batchId) {
+    if (processing || evaluatingCandidateBatchId !== null) return;
+    setEvaluatingCandidateBatchId(batchId);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const res = await evaluateCandidateArena({
+        batch_id: batchId,
+        min_f1_improvement: Number(minF1Improvement),
+        min_recall_floor: Number(minRecallFloor),
+      });
+      const updatedSummary = await getBatchesSummary();
+      setSummary(updatedSummary);
+      setActionMessage(`Candidate Evaluation Arena (Batch ${batchId}): ${res.message}`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setEvaluatingCandidateBatchId(null);
     }
   }
 
@@ -1471,6 +1498,247 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                           </div>
                         )}
                       </div>
+
+                      {/* Iteration 7: Candidate Evaluation Arena (Champion v1 vs Candidate v2) */}
+                      {(batch.policy?.action === 'APPROVE_RETRAINING' || batch.candidate_arena) && (
+                        <div className="neu-card-subtle rounded-2xl p-5 border border-[#D5E4F7] space-y-4">
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-[#E2EAF4]">
+                            <div className="flex items-center gap-2.5">
+                              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#EEF2FF] text-[#4F46E5]">
+                                <Award className="h-4 w-4" />
+                              </div>
+                              <div>
+                                <h4 className="text-xs font-bold text-[#14213D] uppercase tracking-wider">
+                                  Candidate Evaluation Arena (Dual-Validation Quality Gate)
+                                </h4>
+                                <p className="text-[11px] text-[#7A8B9E]">
+                                  Trains isolated Candidate v2 on accumulated data and benchmarks head-to-head against Champion v1 on unseen held-out dates
+                                </p>
+                              </div>
+                            </div>
+
+                            {batch.policy?.action === 'APPROVE_RETRAINING' && (
+                              <button
+                                type="button"
+                                onClick={() => handleRunCandidateArena(batch.batch_id)}
+                                disabled={processing || evaluatingCandidateBatchId !== null}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[#4F46E5] px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-[#4338CA] disabled:opacity-50 cursor-pointer"
+                              >
+                                {evaluatingCandidateBatchId === batch.batch_id ? (
+                                  <>
+                                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                    <span>Training &amp; Gating Candidate v2...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Play className="h-3.5 w-3.5 fill-white" />
+                                    <span>{batch.candidate_arena ? 'Re-Run Candidate Arena' : 'Train &amp; Evaluate Candidate v2'}</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Quality Gate Threshold Controls */}
+                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                            <label className="neu-inset rounded-xl p-3 block">
+                              <span className="text-[#7A8B9E] text-[11px] block">Min ΔF1 Gain Threshold</span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={1}
+                                step="0.01"
+                                value={minF1Improvement}
+                                onChange={(e) => setMinF1Improvement(Math.max(0, Number(e.target.value) || 0))}
+                                className="mt-1 w-full rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 font-bold text-[#14213D] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#4F46E5]"
+                              />
+                            </label>
+                            <label className="neu-inset rounded-xl p-3 block">
+                              <span className="text-[#7A8B9E] text-[11px] block">Recall Safety Floor</span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={1}
+                                step="0.01"
+                                value={minRecallFloor}
+                                onChange={(e) => setMinRecallFloor(Math.min(1, Math.max(0, Number(e.target.value) || 0)))}
+                                className="mt-1 w-full rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 font-bold text-[#14213D] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#4F46E5]"
+                              />
+                            </label>
+                            <div className="neu-inset rounded-xl p-3 col-span-2 flex items-center gap-2 text-[11px] text-[#526581]">
+                              <ShieldCheck className="h-4 w-4 text-[#20B981] shrink-0" />
+                              <span>
+                                Champion v1 (<code className="font-mono text-[#14213D]">model_v1.joblib</code>) is strictly isolated and never overwritten during candidate evaluation.
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Arena Comparison Results */}
+                          {batch.candidate_arena?.gate_result && (() => {
+                            const gate = batch.candidate_arena.gate_result;
+                            const isPromoted = gate.decision === 'PROMOTED';
+                            return (
+                              <div className="space-y-3.5">
+                                {/* Verdict Banner */}
+                                <div
+                                  className={`rounded-xl p-4 border space-y-2 ${
+                                    isPromoted
+                                      ? 'bg-[#E6F8F0] border-[#20B981]/30'
+                                      : 'bg-[#FDECEE] border-[#F16B7A]/30'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold text-white ${
+                                        isPromoted ? 'bg-[#20B981]' : 'bg-[#F16B7A]'
+                                      }`}
+                                    >
+                                      {isPromoted ? (
+                                        <CheckCircle2 className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <AlertTriangle className="h-3.5 w-3.5" />
+                                      )}
+                                      <span>
+                                        {isPromoted
+                                          ? 'CANDIDATE PROMOTED'
+                                          : 'CANDIDATE REJECTED — CHAMPION V1 PRESERVED'}
+                                      </span>
+                                    </span>
+
+                                    <div className="flex items-center gap-2 text-[10px] font-bold">
+                                      <span
+                                        className={`rounded-full px-2.5 py-0.5 border ${
+                                          gate.checks?.f1_gate_passed
+                                            ? 'bg-[#E6F8F0] text-[#20B981] border-[#20B981]/30'
+                                            : 'bg-white text-[#F16B7A] border-[#F16B7A]/30'
+                                        }`}
+                                      >
+                                        F1 Gate (≥ +{gate.config?.min_f1_improvement?.toFixed(2)}): {gate.checks?.f1_gate_passed ? 'PASS' : 'FAIL'}
+                                      </span>
+                                      <span
+                                        className={`rounded-full px-2.5 py-0.5 border ${
+                                          gate.checks?.recall_gate_passed
+                                            ? 'bg-[#E6F8F0] text-[#20B981] border-[#20B981]/30'
+                                            : 'bg-white text-[#F16B7A] border-[#F16B7A]/30'
+                                        }`}
+                                      >
+                                        Recall Floor (≥ {gate.config?.min_recall_floor?.toFixed(2)}): {gate.checks?.recall_gate_passed ? 'PASS' : 'FAIL'}
+                                      </span>
+                                    </div>
+                                  </div>
+
+                                  <p className="text-xs font-medium text-[#14213D] leading-relaxed">
+                                    {gate.reason}
+                                  </p>
+                                </div>
+
+                                {/* Side-by-Side Champion vs Candidate Metrics */}
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 text-xs">
+                                  <div className="neu-inset rounded-xl p-4 space-y-2">
+                                    <div className="flex items-center justify-between border-b border-[#DFE7F1] pb-2">
+                                      <span className="font-bold text-[#14213D]">Champion v1 (Production Baseline)</span>
+                                      <span className="rounded-full bg-[#E8F1FC] px-2 py-0.5 text-[10px] font-bold text-[#2878E5]">
+                                        {gate.champion_preserved ? 'Active · Preserved' : 'Baseline'}
+                                      </span>
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-2 pt-1">
+                                      <div>
+                                        <span className="text-[10px] text-[#7A8B9E] block">Val F1</span>
+                                        <span className="font-bold text-sm text-[#14213D] tabular-nums">
+                                          {formatFloatValue(gate.champion_metrics?.f1)}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-[10px] text-[#7A8B9E] block">Precision</span>
+                                        <span className="font-bold text-sm text-[#14213D] tabular-nums">
+                                          {formatFloatValue(gate.champion_metrics?.precision)}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-[10px] text-[#7A8B9E] block">Recall</span>
+                                        <span className="font-bold text-sm text-[#14213D] tabular-nums">
+                                          {formatFloatValue(gate.champion_metrics?.recall)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="neu-inset rounded-xl p-4 space-y-2">
+                                    <div className="flex items-center justify-between border-b border-[#DFE7F1] pb-2">
+                                      <span className="font-bold text-[#14213D]">Candidate v2 (Accumulated Data)</span>
+                                      <span
+                                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                          isPromoted
+                                            ? 'bg-[#E6F8F0] text-[#20B981]'
+                                            : 'bg-[#FDECEE] text-[#F16B7A]'
+                                        }`}
+                                      >
+                                        ΔF1: {gate.deltas?.f1_delta >= 0 ? `+${formatFloatValue(gate.deltas?.f1_delta)}` : formatFloatValue(gate.deltas?.f1_delta)}
+                                      </span>
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-2 pt-1">
+                                      <div>
+                                        <span className="text-[10px] text-[#7A8B9E] block">Val F1</span>
+                                        <span className="font-bold text-sm text-[#14213D] tabular-nums">
+                                          {formatFloatValue(gate.candidate_metrics?.f1)}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-[10px] text-[#7A8B9E] block">Precision</span>
+                                        <span className="font-bold text-sm text-[#14213D] tabular-nums">
+                                          {formatFloatValue(gate.candidate_metrics?.precision)}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-[10px] text-[#7A8B9E] block">Recall</span>
+                                        <span
+                                          className={`font-bold text-sm tabular-nums ${
+                                            gate.checks?.recall_gate_passed ? 'text-[#20B981]' : 'text-[#F16B7A]'
+                                          }`}
+                                        >
+                                          {formatFloatValue(gate.candidate_metrics?.recall)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Profiling & Split Provenance Strip */}
+                                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-[11px]">
+                                  <div className="rounded-xl bg-[#F8FAFC] p-2.5 border border-[#E2EAF4]">
+                                    <span className="text-[#7A8B9E] block text-[10px]">Held-Out Validation Split</span>
+                                    <span className="font-bold text-[#14213D]">
+                                      {gate.validation_date_range ? `${gate.validation_date_range[0]} → ${gate.validation_date_range[1]}` : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="rounded-xl bg-[#F8FAFC] p-2.5 border border-[#E2EAF4]">
+                                    <span className="text-[#7A8B9E] block text-[10px]">Measured Training Runtime</span>
+                                    <span className="font-bold text-[#14213D] tabular-nums">
+                                      {gate.training_profile?.duration_seconds !== undefined
+                                        ? `${gate.training_profile.duration_seconds.toFixed(3)}s`
+                                        : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="rounded-xl bg-[#F8FAFC] p-2.5 border border-[#E2EAF4]">
+                                    <span className="text-[#7A8B9E] block text-[10px]">Peak RSS Memory</span>
+                                    <span className="font-bold text-[#14213D] tabular-nums">
+                                      {gate.training_profile?.peak_ram_mb !== undefined
+                                        ? `${gate.training_profile.peak_ram_mb.toFixed(1)} MB`
+                                        : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="rounded-xl bg-[#F8FAFC] p-2.5 border border-[#E2EAF4]">
+                                    <span className="text-[#7A8B9E] block text-[10px]">Measured Cost Proxy</span>
+                                    <span className="font-bold text-[#2878E5] tabular-nums">
+                                      {gate.training_cost_estimate?.formatted_cost || 'Estimate Unavailable'}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
 
                       {/* Supervised Performance & Degradation Tracking Panel */}
                       <div className="neu-card-subtle rounded-2xl p-5 border border-[#E2EAF4] space-y-4">
