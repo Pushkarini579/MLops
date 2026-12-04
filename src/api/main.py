@@ -24,9 +24,11 @@ from src.data_engine.validator import (
     validate_dataset,
 )
 from src.data_engine.batch_generator import (
+    DEFAULT_MIN_LABELED_SAMPLES,
     BatchGenerationError,
     BatchMetadata,
     BatchSlice,
+    count_labeled_samples,
     generate_chronological_batches,
 )
 from src.data_engine.temporal import (
@@ -52,15 +54,29 @@ from src.monitoring.performance import (
     evaluate_batch_performance,
 )
 from src.cost_engine.policy_gate import (
+    DEFAULT_COOLDOWN_BATCHES,
     DEFAULT_DECAY_THRESHOLD,
     DEFAULT_DRIFT_PSI_THRESHOLD,
+    DEFAULT_MIN_CONSECUTIVE_DEGRADED,
     DEFAULT_STABLE_PSI_THRESHOLD,
+    CostAwarePolicyConfig,
     PolicyAction,
     PolicyConfig,
     PolicyDecision,
     PolicyGateError,
     PolicyRuleKey,
+    PolicyState,
+    advance_policy_state,
     evaluate_retraining_policy,
+)
+from src.cost_engine.pricing_proxy import (
+    DEFAULT_HOURLY_RATE_USD,
+    DEFAULT_INSTANCE_TYPE,
+    ComputeCostEstimate,
+    PricingAssumption,
+    RuntimeScalingModel,
+    estimate_cost_for_rows,
+    format_proxy_cost_usd,
 )
 from src.model_engine.trainer import (
     DEFAULT_DATE_COLUMN,
@@ -75,11 +91,22 @@ from src.model_engine.trainer import (
 )
 
 SAMPLE_PATH = Path("data/raw/sample_freshretail_50k.csv")
+REFERENCE_ROW_COUNT_DEFAULT = 33_300
+
+# Empirically calibrated O(N log2 N) Random Forest runtime scaling model from experiments.ipynb (Experiment 9.1)
+CALIBRATED_SCALING_MODEL = RuntimeScalingModel(
+    slope_a=6.237458e-07,
+    intercept_b=0.2454,
+    r_squared=0.9459,
+    mae_seconds=0.0246,
+    calibrated_sample_sizes=(1_000, 5_000, 10_000, 20_000, 33_300),
+    calibrated_runtimes_seconds=(0.2092, 0.2991, 0.3555, 0.4425, 0.5383),
+)
 
 app = FastAPI(
     title="SmartRetrain API",
     version="1.0.0",
-    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 1 MVP)",
+    description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 6)",
 )
 
 ALLOWED_ORIGINS = [
@@ -103,17 +130,25 @@ def get_configured_model_path() -> Path:
 
 
 # In-memory batch execution storage (batch_id -> BatchPredictionResult)
-# Preserves chronological batch inference states in memory without requiring a database in Iteration 2.
+# Preserves chronological batch inference states in memory without requiring a database.
 PROCESSED_BATCHES: dict[int, BatchPredictionResult] = {}
 PROCESSED_DRIFT: dict[int, BatchDriftReport] = {}
 PROCESSED_PERFORMANCE: dict[int, BatchPerformanceResult] = {}
 PROCESSED_POLICY: dict[int, PolicyDecision] = {}
 PROCESSED_POLICY_CONFIG: dict[int, PolicyConfig] = {}
 
+# Iteration 6 stateful cost-aware ledger caches (atomically reset in /api/batches/reset)
+PROCESSED_COST_CONFIG: dict[int, Optional[CostAwarePolicyConfig]] = {}
+PROCESSED_COST_ESTIMATE: dict[int, ComputeCostEstimate] = {}
+PROCESSED_LABELED_COUNTS: dict[int, int] = {}
+PROCESSED_POLICY_STATE_BEFORE: dict[int, PolicyState] = {}
+PROCESSED_POLICY_STATE_AFTER: dict[int, PolicyState] = {}
+
 
 def serialize_policy_with_config(
     policy_decision: Optional[PolicyDecision],
     policy_config: Optional[PolicyConfig],
+    cost_config: Optional[CostAwarePolicyConfig] = None,
 ) -> Optional[dict[str, Any]]:
     """Serialize a PolicyDecision and attach the applied configuration dictionary."""
     if policy_decision is None:
@@ -127,7 +162,157 @@ def serialize_policy_with_config(
         }
         data["config"] = cfg_dict
         data["applied_config"] = cfg_dict
+    if cost_config is not None:
+        data["cost_config"] = cost_config.to_dict()
     return data
+
+
+def build_cost_ledger_summary(reference_row_count: int = REFERENCE_ROW_COUNT_DEFAULT) -> dict[str, Any]:
+    """Assemble cumulative Iteration 6 cost-aware governance and compute proxy ledger."""
+    sorted_ids = sorted(PROCESSED_BATCHES.keys())
+    approved_retrains = 0
+    avoided_retrains = 0
+    cost_aware_batches = 0
+    approved_cost_usd = 0.0
+    avoided_cost_usd = 0.0
+    accumulated_rows = reference_row_count
+
+    batch_ledger_entries: list[dict[str, Any]] = []
+    latest_state = PolicyState()
+
+    for b_id in sorted_ids:
+        eval_res = PROCESSED_BATCHES[b_id]
+        accumulated_rows += eval_res.row_count
+        decision = PROCESSED_POLICY.get(b_id)
+        cost_est = PROCESSED_COST_ESTIMATE.get(b_id)
+        cost_cfg = PROCESSED_COST_CONFIG.get(b_id)
+        if cost_cfg is not None:
+            cost_aware_batches += 1
+
+        unit_cost = (
+            float(cost_est.estimated_cost_usd)
+            if (cost_est is not None and cost_est.available and cost_est.estimated_cost_usd is not None)
+            else 0.0
+        )
+
+        if decision is not None:
+            if decision.is_retraining_approved:
+                approved_retrains += 1
+                approved_cost_usd += unit_cost
+            else:
+                avoided_retrains += 1
+                avoided_cost_usd += unit_cost
+
+        if b_id in PROCESSED_POLICY_STATE_AFTER:
+            latest_state = PROCESSED_POLICY_STATE_AFTER[b_id]
+
+        batch_ledger_entries.append({
+            "batch_id": b_id,
+            "action": decision.action.value if decision is not None else None,
+            "rule_key": decision.rule_key.value if decision is not None else None,
+            "cost_aware_enabled": cost_cfg is not None,
+            "labeled_samples": PROCESSED_LABELED_COUNTS.get(b_id, 0),
+            "cost_estimate": cost_est.to_dict() if cost_est is not None else None,
+        })
+
+    next_estimate = estimate_cost_for_rows(accumulated_rows, CALIBRATED_SCALING_MODEL)
+    assumption = PricingAssumption(
+        instance_type=DEFAULT_INSTANCE_TYPE,
+        hourly_rate_usd=DEFAULT_HOURLY_RATE_USD,
+    )
+
+    return {
+        "processed_batches_count": len(sorted_ids),
+        "cost_aware_active_batches": cost_aware_batches,
+        "approved_retrains": approved_retrains,
+        "avoided_retrains": avoided_retrains,
+        "estimated_proxy_cost_approved_usd": round(approved_cost_usd, 6),
+        "formatted_approved_cost": format_proxy_cost_usd(approved_cost_usd),
+        "estimated_proxy_cost_avoided_usd": round(avoided_cost_usd, 6),
+        "formatted_avoided_cost": format_proxy_cost_usd(avoided_cost_usd),
+        "current_state": latest_state.to_dict(),
+        "accumulated_training_rows": accumulated_rows,
+        "next_retrain_estimate": next_estimate.to_dict(),
+        "scaling_model": CALIBRATED_SCALING_MODEL.to_dict(),
+        "pricing_assumption": assumption.to_dict(),
+        "entries": batch_ledger_entries,
+    }
+
+
+def _recompute_batch_policy_and_cascade(
+    start_batch_id: int,
+    new_policy_config: PolicyConfig,
+    new_cost_config: Optional[CostAwarePolicyConfig],
+    new_decay_threshold: float,
+) -> tuple[Optional[BatchPerformanceResult], Optional[PolicyDecision]]:
+    """Re-evaluate cached batch policy under updated thresholds/guards and cascade PolicyState forward."""
+    sorted_ids = sorted(PROCESSED_BATCHES.keys())
+    updated_target_perf: Optional[BatchPerformanceResult] = None
+    updated_target_decision: Optional[PolicyDecision] = None
+
+    for b_id in sorted_ids:
+        if b_id < start_batch_id:
+            continue
+
+        prev_state = (
+            PROCESSED_POLICY_STATE_AFTER.get(b_id - 1, PolicyState())
+            if b_id > 1
+            else PolicyState()
+        )
+        cached_drift = PROCESSED_DRIFT.get(b_id)
+        cached_perf = PROCESSED_PERFORMANCE.get(b_id)
+        labeled_cnt = PROCESSED_LABELED_COUNTS.get(b_id, 0)
+        cost_est = PROCESSED_COST_ESTIMATE.get(b_id)
+
+        if b_id == start_batch_id:
+            eff_policy_cfg = new_policy_config
+            eff_cost_cfg = new_cost_config
+            eff_perf = resolve_performance_with_decay_threshold(cached_perf, new_decay_threshold)
+        else:
+            eff_policy_cfg = PROCESSED_POLICY_CONFIG.get(b_id, new_policy_config)
+            eff_cost_cfg = PROCESSED_COST_CONFIG.get(b_id)
+            eff_perf = cached_perf
+
+        if eff_cost_cfg is not None:
+            decision = evaluate_retraining_policy(
+                drift_report=cached_drift,
+                performance_result=eff_perf,
+                batch_id=b_id,
+                config=eff_policy_cfg,
+                policy_state=prev_state,
+                cost_config=eff_cost_cfg,
+                batch_labeled_samples=labeled_cnt,
+                cost_estimate=cost_est,
+            )
+        else:
+            decision = evaluate_retraining_policy(
+                drift_report=cached_drift,
+                performance_result=eff_perf,
+                batch_id=b_id,
+                config=eff_policy_cfg,
+                cost_estimate=cost_est,
+            )
+
+        next_state = advance_policy_state(
+            prev_state,
+            decision,
+            batch_labeled_samples=labeled_cnt,
+            retrain_executed=False,
+        )
+
+        if eff_perf is not None:
+            PROCESSED_PERFORMANCE[b_id] = eff_perf
+        PROCESSED_POLICY[b_id] = decision
+        PROCESSED_POLICY_CONFIG[b_id] = eff_policy_cfg
+        PROCESSED_COST_CONFIG[b_id] = eff_cost_cfg
+        PROCESSED_POLICY_STATE_BEFORE[b_id] = prev_state
+        PROCESSED_POLICY_STATE_AFTER[b_id] = next_state
+
+        if b_id == start_batch_id:
+            updated_target_perf = eff_perf
+            updated_target_decision = decision
+
+    return updated_target_perf, updated_target_decision
 
 
 def resolve_performance_with_decay_threshold(
@@ -509,8 +694,14 @@ def get_batches_summary() -> dict[str, Any]:
                     serialize_policy_with_config(
                         PROCESSED_POLICY.get(b_id),
                         PROCESSED_POLICY_CONFIG.get(b_id),
+                        PROCESSED_COST_CONFIG.get(b_id),
                     )
                     if is_processed
+                    else None
+                ),
+                "cost_estimate": (
+                    PROCESSED_COST_ESTIMATE[b_id].to_dict()
+                    if is_processed and b_id in PROCESSED_COST_ESTIMATE
                     else None
                 ),
             }
@@ -528,6 +719,7 @@ def get_batches_summary() -> dict[str, Any]:
             "processed_count": len(PROCESSED_BATCHES),
             "next_batch_id": next_batch_id,
             "model_ready": model_ready,
+            "cost_ledger": build_cost_ledger_summary(reference_row_count=len(ref_df)),
         }
     except (TemporalValidationError, BatchGenerationError) as e:
         raise HTTPException(
@@ -541,17 +733,29 @@ def get_batches_summary() -> dict[str, Any]:
         )
 
 
+@app.get("/api/cost/ledger")
+def get_cost_ledger() -> dict[str, Any]:
+    """Return cumulative Iteration 6 cost-aware decision ledger and cloud proxy estimates."""
+    return build_cost_ledger_summary()
+
+
 @app.post("/api/batches/{batch_id}/predict")
 def predict_batch(
     batch_id: int,
     decay_threshold: Optional[float] = None,
     drift_psi_threshold: Optional[float] = None,
     stable_psi_threshold: Optional[float] = None,
+    cost_aware: Optional[bool] = None,
+    min_consecutive_degraded: Optional[int] = None,
+    cooldown_batches: Optional[int] = None,
+    min_labeled_samples: Optional[int] = None,
+    max_retrain_cost_usd: Optional[float] = None,
 ) -> dict[str, Any]:
     """Score incoming chronological batch slice using the fixed Champion baseline model.
 
     Enforces strict chronological sequence: Batch 1 must be processed before Batch 2.
-    Safe against repeated requests (idempotent duplicate detection).
+    Safe against repeated requests (idempotent duplicate detection) and supports
+    cache-aware threshold and Iteration 6 cost-aware guard re-evaluation without re-scoring.
     """
     if batch_id < 1 or batch_id > 2:
         raise HTTPException(
@@ -559,7 +763,7 @@ def predict_batch(
             detail=f"Invalid batch ID {batch_id}. Expected batch 1 or 2.",
         )
 
-    # Validate optional policy threshold query parameters
+    # Validate optional Iteration 5 policy threshold query parameters
     if decay_threshold is not None:
         if not math.isfinite(decay_threshold) or decay_threshold < 0:
             raise HTTPException(
@@ -586,6 +790,29 @@ def predict_batch(
             detail=f"drift_psi_threshold ({resolved_drift}) must strictly exceed stable_psi_threshold ({resolved_stable}).",
         )
 
+    # Validate optional Iteration 6 cost-aware guard query parameters BEFORE cache access
+    if min_consecutive_degraded is not None and min_consecutive_degraded < 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"min_consecutive_degraded must be an integer >= 1, got {min_consecutive_degraded}.",
+        )
+    if cooldown_batches is not None and cooldown_batches < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"cooldown_batches must be a non-negative integer, got {cooldown_batches}.",
+        )
+    if min_labeled_samples is not None and min_labeled_samples < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"min_labeled_samples must be a non-negative integer, got {min_labeled_samples}.",
+        )
+    if max_retrain_cost_usd is not None:
+        if not math.isfinite(max_retrain_cost_usd) or max_retrain_cost_usd <= 0.0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"max_retrain_cost_usd must be a positive finite number, got {max_retrain_cost_usd}.",
+            )
+
     effective_decay = decay_threshold if decay_threshold is not None else DEFAULT_DECAY_THRESHOLD
     effective_config = PolicyConfig(
         decay_threshold=effective_decay,
@@ -593,6 +820,35 @@ def predict_batch(
         drift_psi_threshold=resolved_drift,
     )
     has_override = any(arg is not None for arg in (decay_threshold, drift_psi_threshold, stable_psi_threshold))
+    has_cost_guard_params = any(
+        arg is not None
+        for arg in (min_consecutive_degraded, cooldown_batches, min_labeled_samples, max_retrain_cost_usd)
+    )
+    has_cost_override = (cost_aware is not None) or has_cost_guard_params
+
+    if cost_aware is False:
+        effective_cost_config: Optional[CostAwarePolicyConfig] = None
+    elif cost_aware is True or has_cost_guard_params:
+        effective_cost_config = CostAwarePolicyConfig(
+            min_consecutive_degraded=(
+                min_consecutive_degraded
+                if min_consecutive_degraded is not None
+                else DEFAULT_MIN_CONSECUTIVE_DEGRADED
+            ),
+            cooldown_batches=(
+                cooldown_batches
+                if cooldown_batches is not None
+                else DEFAULT_COOLDOWN_BATCHES
+            ),
+            min_labeled_samples=(
+                min_labeled_samples
+                if min_labeled_samples is not None
+                else DEFAULT_MIN_LABELED_SAMPLES
+            ),
+            max_retrain_cost_usd=max_retrain_cost_usd,
+        )
+    else:
+        effective_cost_config = None
 
     # Check model artifact availability
     model_path = get_configured_model_path()
@@ -615,31 +871,45 @@ def predict_batch(
         cached_drift = PROCESSED_DRIFT.get(batch_id)
         cached_perf = PROCESSED_PERFORMANCE.get(batch_id)
         cached_config = PROCESSED_POLICY_CONFIG.get(batch_id)
+        cached_cost_config = PROCESSED_COST_CONFIG.get(batch_id)
+        cached_cost_est = PROCESSED_COST_ESTIMATE.get(batch_id)
 
-        # If valid threshold overrides are provided, reuse cached drift & performance telemetry
-        # and update threshold-dependent performance metadata and policy decision without re-running model inference.
-        if has_override:
-            if cached_config != effective_config:
-                updated_perf = resolve_performance_with_decay_threshold(cached_perf, effective_decay)
-                policy_decision = evaluate_retraining_policy(
-                    drift_report=cached_drift,
-                    performance_result=updated_perf,
-                    batch_id=batch_id,
-                    config=effective_config,
+        # If valid threshold or Iteration 6 cost-aware overrides are provided, reuse cached drift &
+        # performance telemetry and cascade updated policy state forward without re-running inference.
+        if has_override or has_cost_override:
+            target_policy_cfg = (
+                effective_config
+                if has_override
+                else (cached_config if cached_config is not None else effective_config)
+            )
+            target_decay = (
+                effective_decay
+                if decay_threshold is not None
+                else target_policy_cfg.decay_threshold
+            )
+            target_cost_cfg = (
+                effective_cost_config
+                if has_cost_override
+                else cached_cost_config
+            )
+
+            if cached_config != target_policy_cfg or cached_cost_config != target_cost_cfg:
+                current_perf, policy_decision = _recompute_batch_policy_and_cascade(
+                    start_batch_id=batch_id,
+                    new_policy_config=target_policy_cfg,
+                    new_cost_config=target_cost_cfg,
+                    new_decay_threshold=target_decay,
                 )
-                if updated_perf is not None:
-                    PROCESSED_PERFORMANCE[batch_id] = updated_perf
-                PROCESSED_POLICY[batch_id] = policy_decision
-                PROCESSED_POLICY_CONFIG[batch_id] = effective_config
-                current_perf = updated_perf
             else:
                 policy_decision = PROCESSED_POLICY.get(batch_id)
                 current_perf = cached_perf
-            current_config = effective_config
+            current_config = target_policy_cfg
+            current_cost_config = target_cost_cfg
         else:
             policy_decision = PROCESSED_POLICY.get(batch_id)
             current_perf = cached_perf
             current_config = cached_config if cached_config is not None else effective_config
+            current_cost_config = cached_cost_config
 
         return {
             "success": True,
@@ -649,7 +919,9 @@ def predict_batch(
             "result": cached_result.to_dict(),
             "drift": cached_drift.to_dict() if cached_drift is not None else None,
             "performance": current_perf.to_dict() if current_perf is not None else None,
-            "policy": serialize_policy_with_config(policy_decision, current_config),
+            "policy": serialize_policy_with_config(policy_decision, current_config, current_cost_config),
+            "cost_estimate": cached_cost_est.to_dict() if cached_cost_est is not None else None,
+            "cost_ledger": build_cost_ledger_summary(),
         }
 
     # Load model (strictly read-only)
@@ -670,7 +942,7 @@ def predict_batch(
 
     try:
         df = pd.read_csv(SAMPLE_PATH)
-        _, batches = generate_chronological_batches(df)
+        ref_df, batches = generate_chronological_batches(df)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -723,13 +995,44 @@ def predict_batch(
             detail=f"Performance evaluation failed on Batch {batch_id}: {e}",
         )
 
+    # Compute Iteration 6 labeled sample count and projected proxy compute cost
+    batch_labeled = count_labeled_samples(getattr(target_batch, "y", None))
+    accumulated_rows = len(ref_df) + sum(
+        b.metadata.row_count for b in batches if b.metadata.batch_id <= batch_id
+    )
+    batch_cost_estimate = estimate_cost_for_rows(accumulated_rows, CALIBRATED_SCALING_MODEL)
+    prev_state = (
+        PROCESSED_POLICY_STATE_AFTER.get(batch_id - 1, PolicyState())
+        if batch_id > 1
+        else PolicyState()
+    )
+
     # Evaluate retraining policy gate decision on batch monitoring signals
     try:
-        policy_decision = evaluate_retraining_policy(
-            drift_report=drift_report,
-            performance_result=perf_result,
-            batch_id=batch_id,
-            config=effective_config,
+        if effective_cost_config is not None:
+            policy_decision = evaluate_retraining_policy(
+                drift_report=drift_report,
+                performance_result=perf_result,
+                batch_id=batch_id,
+                config=effective_config,
+                policy_state=prev_state,
+                cost_config=effective_cost_config,
+                batch_labeled_samples=batch_labeled,
+                cost_estimate=batch_cost_estimate,
+            )
+        else:
+            policy_decision = evaluate_retraining_policy(
+                drift_report=drift_report,
+                performance_result=perf_result,
+                batch_id=batch_id,
+                config=effective_config,
+                cost_estimate=batch_cost_estimate,
+            )
+        next_state = advance_policy_state(
+            prev_state,
+            policy_decision,
+            batch_labeled_samples=batch_labeled,
+            retrain_executed=False,
         )
     except PolicyGateError as e:
         raise HTTPException(
@@ -742,12 +1045,17 @@ def predict_batch(
             detail=f"Policy gate evaluation failed on Batch {batch_id}: {e}",
         )
 
-    # Atomic state commit: record evaluation, drift, performance, policy, and config states
+    # Atomic state commit: record evaluation, drift, performance, policy, config, and Iteration 6 ledger states
     PROCESSED_BATCHES[batch_id] = eval_result
     PROCESSED_DRIFT[batch_id] = drift_report
     PROCESSED_PERFORMANCE[batch_id] = perf_result
     PROCESSED_POLICY[batch_id] = policy_decision
     PROCESSED_POLICY_CONFIG[batch_id] = effective_config
+    PROCESSED_COST_CONFIG[batch_id] = effective_cost_config
+    PROCESSED_COST_ESTIMATE[batch_id] = batch_cost_estimate
+    PROCESSED_LABELED_COUNTS[batch_id] = batch_labeled
+    PROCESSED_POLICY_STATE_BEFORE[batch_id] = prev_state
+    PROCESSED_POLICY_STATE_AFTER[batch_id] = next_state
 
     return {
         "success": True,
@@ -757,18 +1065,25 @@ def predict_batch(
         "result": eval_result.to_dict(),
         "drift": drift_report.to_dict(),
         "performance": perf_result.to_dict(),
-        "policy": serialize_policy_with_config(policy_decision, effective_config),
+        "policy": serialize_policy_with_config(policy_decision, effective_config, effective_cost_config),
+        "cost_estimate": batch_cost_estimate.to_dict(),
+        "cost_ledger": build_cost_ledger_summary(reference_row_count=len(ref_df)),
     }
 
 
 @app.post("/api/batches/reset")
 def reset_batch_simulation() -> dict[str, Any]:
-    """Reset the in-memory batch simulation stream state."""
+    """Reset the in-memory batch simulation stream and Iteration 6 cost-aware ledger state."""
     PROCESSED_BATCHES.clear()
     PROCESSED_DRIFT.clear()
     PROCESSED_PERFORMANCE.clear()
     PROCESSED_POLICY.clear()
     PROCESSED_POLICY_CONFIG.clear()
+    PROCESSED_COST_CONFIG.clear()
+    PROCESSED_COST_ESTIMATE.clear()
+    PROCESSED_LABELED_COUNTS.clear()
+    PROCESSED_POLICY_STATE_BEFORE.clear()
+    PROCESSED_POLICY_STATE_AFTER.clear()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",

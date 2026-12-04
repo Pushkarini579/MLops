@@ -218,3 +218,39 @@ def test_fresh_process_import_isolation():
     ]
     res4 = subprocess.run(cmd4, capture_output=True, text=True)
     assert res4.returncode == 0, f"src.data_engine top-level fresh import failed: {res4.stderr}"
+
+
+def test_count_labeled_samples_handles_nulls_and_none():
+    """Verify count_labeled_samples counts non-null labels accurately."""
+    from src.data_engine.batch_generator import count_labeled_samples
+
+    assert count_labeled_samples(None) == 0
+    assert count_labeled_samples(pd.Series([], dtype="float64")) == 0
+    assert count_labeled_samples(pd.Series([1, 0, None, 1, float("nan")])) == 3
+    assert count_labeled_samples([0, 1, 1, None]) == 3
+
+
+def test_compute_cumulative_labeled_samples_and_volume_check(committed_sample_df: pd.DataFrame):
+    """Verify cumulative labeled sample tracking across historical batches and retrain boundaries."""
+    from src.data_engine.batch_generator import (
+        DEFAULT_MIN_LABELED_SAMPLES,
+        compute_cumulative_labeled_samples,
+        is_sample_volume_sufficient,
+    )
+
+    _, batches = generate_chronological_batches(committed_sample_df, ref_days=60, batch_days=15)
+
+    assert DEFAULT_MIN_LABELED_SAMPLES == 500
+    assert compute_cumulative_labeled_samples(batches) == 16_650
+    assert compute_cumulative_labeled_samples(batches, up_to_batch_id=1) == 8_325
+    assert compute_cumulative_labeled_samples(batches, last_retrain_batch_id=1) == 8_325
+    assert compute_cumulative_labeled_samples(batches, last_retrain_batch_id=2) == 0
+
+    assert is_sample_volume_sufficient(500) is True
+    assert is_sample_volume_sufficient(499) is False
+    assert is_sample_volume_sufficient(8_325, min_labeled_samples=500) is True
+
+    with pytest.raises(BatchGenerationError):
+        compute_cumulative_labeled_samples(batches, last_retrain_batch_id=-1)
+    with pytest.raises(BatchGenerationError):
+        is_sample_volume_sufficient(-1)

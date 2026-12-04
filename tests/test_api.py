@@ -1295,3 +1295,170 @@ def test_api_threshold_override_telemetry_consistency_015_then_030(isolate_model
         assert b1_sum["performance"]["performance_status"] == "healthy"
         assert b1_sum["policy"]["config"]["decay_threshold"] == 0.30
         assert b1_sum["policy"]["action"] == "SKIP"
+
+
+# =============================================================================
+# Iteration 6 — Stage 6D: Cost-Aware Decision Engine & Compute Ledger API Tests
+# =============================================================================
+
+
+def test_api_cost_ledger_initial_state():
+    """Verify GET /api/cost/ledger returns transparent proxy assumptions before batches run."""
+    client.post("/api/batches/reset")
+    res = client.get("/api/cost/ledger")
+    assert res.status_code == 200
+    ledger = res.json()
+
+    assert ledger["processed_batches_count"] == 0
+    assert ledger["approved_retrains"] == 0
+    assert ledger["avoided_retrains"] == 0
+    assert ledger["pricing_assumption"]["instance_type"] == "AWS c5.xlarge"
+    assert ledger["pricing_assumption"]["hourly_rate_usd"] == pytest.approx(0.17)
+    assert ledger["pricing_assumption"]["is_proxy"] is True
+    assert ledger["next_retrain_estimate"]["available"] is True
+    assert ledger["next_retrain_estimate"]["status_label"] == "Estimated Proxy"
+    assert ledger["scaling_model"]["r_squared"] > 0.9
+
+
+def test_api_cost_aware_persistence_across_historical_batches(isolate_model_path: Path):
+    """Verify cost_aware=true defers Batch 1 (1/2) as WAIT and approves Batch 2 (2/2)."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Batch 1 with cost_aware=true -> single degraded batch held on transient watchlist
+    res1 = client.post("/api/batches/1/predict?cost_aware=true")
+    assert res1.status_code == 200
+    d1 = res1.json()
+    assert d1["policy"]["action"] == "WAIT"
+    assert d1["policy"]["rule_key"] == "TRANSIENT_DEGRADATION_WATCHLIST"
+    assert d1["policy"]["cost_analysis"]["consecutive_degraded_after"] == 1
+    assert d1["policy"]["cost_analysis"]["min_consecutive_degraded"] == 2
+    assert d1["policy"]["cost_analysis"]["cumulative_labeled_samples_after"] == 8325
+    assert d1["cost_estimate"]["available"] is True
+    assert d1["cost_estimate"]["is_proxy"] is True
+    assert d1["cost_ledger"]["avoided_retrains"] == 1
+    assert d1["cost_ledger"]["approved_retrains"] == 0
+
+    # Batch 2 with cost_aware=true -> 2/2 consecutive degraded confirms persistence -> APPROVE_RETRAINING
+    res2 = client.post("/api/batches/2/predict?cost_aware=true")
+    assert res2.status_code == 200
+    d2 = res2.json()
+    assert d2["policy"]["action"] == "APPROVE_RETRAINING"
+    assert d2["policy"]["rule_key"] == "SILENT_CONCEPT_DRIFT"
+    assert d2["policy"]["cost_analysis"]["consecutive_degraded_after"] == 2
+    assert d2["policy"]["cost_analysis"]["cumulative_labeled_samples_after"] == 16650
+    assert d2["cost_ledger"]["avoided_retrains"] == 1
+    assert d2["cost_ledger"]["approved_retrains"] == 1
+    assert d2["cost_ledger"]["cost_aware_active_batches"] == 2
+
+    # Summary and dedicated ledger endpoint agree
+    ledger = client.get("/api/cost/ledger").json()
+    assert ledger["processed_batches_count"] == 2
+    assert ledger["approved_retrains"] == 1
+    assert ledger["avoided_retrains"] == 1
+    assert ledger["current_state"]["consecutive_degraded_batches"] == 2
+
+
+def test_api_cost_aware_query_validation_errors(isolate_model_path: Path):
+    """Verify invalid Iteration 6 query parameters return HTTP 400 before and after caching."""
+    if not SAMPLE_CSV_PATH.is_file():
+        pytest.skip("Sample CSV not found")
+
+    _create_mock_fitted_model(isolate_model_path)
+    client.post("/api/batches/reset")
+
+    bad_queries = [
+        "min_consecutive_degraded=0",
+        "cooldown_batches=-1",
+        "min_labeled_samples=-5",
+        "max_retrain_cost_usd=-0.01",
+        "max_retrain_cost_usd=0",
+        "max_retrain_cost_usd=nan",
+    ]
+    for q in bad_queries:
+        res = client.post(f"/api/batches/1/predict?{q}")
+        assert res.status_code == 400, f"Expected 400 for {q}, got {res.status_code}"
+
+    # Process batch 1 validly, then verify invalid params are still rejected before cache hit
+    assert client.post("/api/batches/1/predict").status_code == 200
+    for q in bad_queries:
+        res = client.post(f"/api/batches/1/predict?{q}")
+        assert res.status_code == 400, f"Expected cached 400 for {q}, got {res.status_code}"
+
+
+def test_api_cached_override_toggles_cost_aware_without_rescoring(isolate_model_path: Path):
+    """Verify switching cached Batch 1 from stateless to cost_aware=true re-evaluates without rescoring."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    # Initial stateless evaluation on Batch 1 -> APPROVE_RETRAINING
+    res1 = client.post("/api/batches/1/predict")
+    assert res1.status_code == 200
+    assert res1.json()["policy"]["action"] == "APPROVE_RETRAINING"
+
+    from unittest.mock import patch
+    with patch("src.api.main.score_batch") as mock_score, \
+         patch("src.api.main.FeatureDriftDetector.evaluate_batch") as mock_drift, \
+         patch("src.api.main.evaluate_batch_performance") as mock_perf:
+
+        # Toggle cost_aware=true on cached Batch 1 -> WAIT (TRANSIENT_DEGRADATION_WATCHLIST)
+        res_ca = client.post("/api/batches/1/predict?cost_aware=true")
+        assert res_ca.status_code == 200
+        d_ca = res_ca.json()
+        assert d_ca["already_processed"] is True
+        assert d_ca["policy"]["action"] == "WAIT"
+        assert d_ca["policy"]["rule_key"] == "TRANSIENT_DEGRADATION_WATCHLIST"
+
+        # Toggle back to cost_aware=false -> APPROVE_RETRAINING
+        res_st = client.post("/api/batches/1/predict?cost_aware=false")
+        assert res_st.status_code == 200
+        assert res_st.json()["policy"]["action"] == "APPROVE_RETRAINING"
+
+        mock_score.assert_not_called()
+        mock_drift.assert_not_called()
+        mock_perf.assert_not_called()
+
+
+def test_api_cost_cap_guard_skips_when_exceeded(isolate_model_path: Path):
+    """Verify tight max_retrain_cost_usd triggers SKIP (COST_BENEFIT_UNJUSTIFIED)."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    res = client.post(
+        "/api/batches/1/predict?cost_aware=true&min_consecutive_degraded=1&max_retrain_cost_usd=0.000001"
+    )
+    assert res.status_code == 200
+    pol = res.json()["policy"]
+    assert pol["action"] == "SKIP"
+    assert pol["rule_key"] == "COST_BENEFIT_UNJUSTIFIED"
+
+
+def test_api_reset_atomically_clears_cost_ledger(isolate_model_path: Path):
+    """Verify POST /api/batches/reset clears Iteration 6 cost ledger and state caches."""
+    if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
+        pytest.skip("Prerequisites not found")
+
+    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    client.post("/api/batches/reset")
+
+    assert client.post("/api/batches/1/predict?cost_aware=true").status_code == 200
+    ledger_before = client.get("/api/cost/ledger").json()
+    assert ledger_before["processed_batches_count"] == 1
+    assert ledger_before["current_state"]["consecutive_degraded_batches"] == 1
+
+    assert client.post("/api/batches/reset").status_code == 200
+    ledger_after = client.get("/api/cost/ledger").json()
+    assert ledger_after["processed_batches_count"] == 0
+    assert ledger_after["avoided_retrains"] == 0
+    assert ledger_after["approved_retrains"] == 0
+    assert ledger_after["current_state"]["consecutive_degraded_batches"] == 0
+    assert ledger_after["current_state"]["cumulative_new_labeled_samples"] == 0

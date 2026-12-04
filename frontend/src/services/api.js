@@ -110,8 +110,30 @@ export async function getBatchesSummary() {
   return res.json();
 }
 
-export async function predictBatch(batchId) {
-  const res = await fetch(`${API_BASE}/batches/${batchId}/predict`, {
+export async function getCostLedger() {
+  const res = await fetch(`${API_BASE}/cost/ledger`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to fetch cost ledger (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function predictBatch(batchId, options = {}) {
+  const params = new URLSearchParams();
+  if (options && typeof options === 'object') {
+    Object.entries(options).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '') {
+        params.append(key, String(value));
+      }
+    });
+  }
+  const queryString = params.toString();
+  const url = queryString
+    ? `${API_BASE}/batches/${batchId}/predict?${queryString}`
+    : `${API_BASE}/batches/${batchId}/predict`;
+
+  const res = await fetch(url, {
     method: 'POST',
   });
   const data = await res.json().catch(() => ({}));

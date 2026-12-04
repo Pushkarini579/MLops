@@ -2,13 +2,13 @@
 
 SmartRetrain is a production-grade machine learning platform for monitoring data quality, temporal batch evaluation, feature distribution shift (covariate drift), and supervised model performance decay in high-volume retail supply-chain demand and stockout prediction models.
 
-Current Milestone: **Iteration 5 — Basic Retraining Policy Gate & Isolated Candidate Training** (Deterministic Multi-Signal Decision Matrix, Safe Candidate Training, and Telemetry Dashboard Integration).
+Current Milestone: **Iteration 6 — Cost-Aware Decision Engine & Compute Estimation** (Persistence Filtering, Cooldown Windows, Cumulative Labeled Sample Floor, Cloud Compute Pricing Proxy, and Live Cost-Aware Ledger).
 
 ---
 
 ## 1. System Architecture and Repository Layout
 
-The platform follows a modular architecture separating data validation, baseline modeling, statistical monitoring, REST API delivery, and the interactive user interface:
+The platform follows a modular architecture separating data validation, baseline modeling, statistical monitoring, cost-aware governance, REST API delivery, and the interactive user interface:
 
 ```text
 miniproj/
@@ -22,7 +22,7 @@ miniproj/
 │   ├── data_engine/
 │   │   ├── validator.py                    # Schema, type, and domain contract validator
 │   │   ├── temporal.py                     # Chronological ordering & leakage verification
-│   │   └── batch_generator.py              # Chronological partitioning into reference & evaluation batches
+│   │   └── batch_generator.py              # Chronological partitioning & cumulative labeled sample tracking
 │   ├── model_engine/
 │   │   ├── trainer.py                      # Chronological baseline & candidate trainer, atomic persistence, & profiler
 │   │   └── evaluator.py                    # Batch scoring, supervised metrics, & runtime profiling
@@ -32,13 +32,14 @@ miniproj/
 │   │   └── performance.py                  # Supervised performance monitoring & signed F1 degradation engine
 │   ├── cost_engine/
 │   │   ├── profiler.py                     # Wall-clock runtime and RSS peak RAM profiler
-│   │   └── policy_gate.py                  # Deterministic policy gate evaluating APPROVE_RETRAINING, SKIP, & WAIT
+│   │   ├── pricing_proxy.py                # AWS c5.xlarge ($0.170/hr) proxy cost & O(N log N) scaling estimator
+│   │   └── policy_gate.py                  # Tri-state & stateful cost-aware policy gate (persistence, cooldown, volume)
 │   └── api/
-│       └── main.py                         # FastAPI REST endpoints with atomic cache orchestration & policy evaluation
+│       └── main.py                         # FastAPI REST endpoints with atomic caches, policy gate, & cost ledger
 ├── frontend/                               # React 19 + Vite dashboard
 │   ├── src/
 │   │   ├── pages/
-│   │   │   ├── BatchSimulation.jsx         # Multi-signal simulation, PSI/KS table, performance, & policy decision panel
+│   │   │   ├── BatchSimulation.jsx         # Multi-signal simulation, policy panel, & Cost-Aware Compute Ledger
 │   │   │   ├── DatasetValidation.jsx       # Schema and data contract validation interface
 │   │   │   ├── ModelTraining.jsx           # Baseline training and profiling interface
 │   │   │   └── Overview.jsx                # High-level system overview
@@ -46,25 +47,26 @@ miniproj/
 │   │   └── services/
 │   │       └── api.js                      # REST API client
 │   └── package.json
-├── tests/                                  # Automated test suite (263 test cases passed in latest reported pytest run)
-│   ├── test_api.py                         # FastAPI endpoints, overrides, cache re-eval, & policy (38 test functions)
+├── tests/                                  # Automated test suite (307 collected pytest cases passed in latest run)
+│   ├── test_api.py                         # FastAPI endpoints, overrides, cost ledger, & cache tests (44 test functions)
 │   ├── test_app.py                         # Minimal Streamlit MVP prototype tests (4 test functions)
-│   ├── test_batch_generator.py             # Chronological slicing & date boundary tests (9 test functions)
+│   ├── test_batch_generator.py             # Chronological slicing & labeled sample volume tests (11 test functions)
 │   ├── test_drift_detector.py              # PSI & KS mathematical & architectural tests (54 test functions)
 │   ├── test_evaluator.py                   # Model scoring & batch evaluation tests (6 test functions)
 │   ├── test_performance.py                 # Supervised metrics & F1 degradation engine tests (18 test functions)
-│   ├── test_policy_gate.py                 # Retraining policy gate, watchlist, & validation (39 test functions)
+│   ├── test_policy_gate.py                 # Policy gate, persistence, cooldown, & volume guard tests (48 test functions)
+│   ├── test_pricing_proxy.py               # Cloud pricing proxy & O(N log N) scaling tests (14 test functions)
 │   ├── test_profiler.py                    # Runtime & memory profiler tests (8 test functions)
 │   ├── test_temporal.py                    # Temporal ordering & leakage tests (12 test functions)
 │   ├── test_trainer.py                     # Baseline & isolated candidate model training (27 test functions)
 │   └── test_validator.py                   # Data validation & schema integrity tests (17 test functions)
-├── experiments.ipynb                       # Grounded empirical drift & performance experiments notebook (22 cells)
+├── experiments.ipynb                       # Grounded empirical drift, policy, & runtime scaling notebook (28 cells)
 ├── requirements.txt                        # Python dependencies
 └── WORK_BREAKDOWN_AND_EXPERIMENT_GUIDE.md  # Engineering specification and milestones
 ```
 
 > [!NOTE]
-> **Test Inventory Accounting:** The repository defines **232 static test functions** (`def test_*`) across 11 test modules. When executed via `pytest`, parametrization expands these definitions into **263 distinct test cases**, all of which passed in the latest reported full test run (`263 passed`). Static function counts are provided above to reflect the physical codebase accurately without confusing test definitions with parametrized execution cases. Tests were not rerun during this documentation-only review.
+> **Test Inventory Accounting:** The repository defines **263 static test functions** (`def test_*`) across 12 test modules. When executed via `pytest`, parametrization expands these definitions into **307 collected test cases**, all of which passed in the full verification run (`307 passed in 31.14s`). Static function counts are listed per file above to accurately reflect physical test definitions without conflating them with parametrized execution cases.
 
 ---
 
@@ -208,7 +210,46 @@ Model retraining is encapsulated in `src/model_engine/trainer.py::train_candidat
 
 ---
 
-## 6. Setup, Execution, and Verification Commands
+## 6. Cost-Aware Decision Engine & Compute Estimation (Iteration 6)
+
+Iteration 6 upgrades the policy gate into a stateful, cost-aware governance engine (`src/cost_engine/pricing_proxy.py`, `src/cost_engine/policy_gate.py`, `src/data_engine/batch_generator.py`) designed to prevent knee-jerk retraining on transient blips and quantify projected cloud compute proxies transparently.
+
+### A. Cloud Compute Pricing Proxy & Runtime Scaling (`src/cost_engine/pricing_proxy.py`)
+- **Proxy Formula (AWS `c5.xlarge` @ `$0.170/hr` assumption):**
+  $$\text{Cost Proxy (\$)} = \frac{T_{\text{est}}}{3600} \times 0.170$$
+- **Strict Separation & Proxy Honesty:** Physical execution measurements (`duration_seconds`, `peak_ram_mb` via `profiler.py`) are strictly decoupled from the price-rate assumption. All dollar figures are explicitly labeled as **Estimated Proxies**, never actual cloud invoices.
+- **Graceful Degradation:** Missing, negative, or non-finite runtime parameters return `available=False` and `"Estimate Unavailable"` with strictly JSON-safe `null` numeric fields.
+- **Empirical $O(N \log_2 N)$ Scaling Benchmark (`experiments.ipynb`, Experiment 9.1):**
+
+| Training Rows ($N$) | Measured Runtime (s) | Peak RAM (MB) | Additional RAM (MB) | Fitted $O(N \log_2 N)$ (s) | Estimated Proxy Cost (USD) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 1,000 | 0.2092 | 394.35 | 4.59 | 0.2516 | `$0.000010` |
+| 5,000 | 0.2991 | 412.96 | 18.97 | 0.2837 | `$0.000014` |
+| 10,000 | 0.3555 | 425.29 | 31.77 | 0.3283 | `$0.000017` |
+| 20,000 | 0.4425 | 457.83 | 64.31 | 0.4236 | `$0.000021` |
+| 33,300 | 0.5383 | 484.61 | 94.27 | 0.5574 | `$0.000025` |
+
+Fitted scaling model: $T_{\text{est}}(N) = \max(0,\; 6.2375 \times 10^{-7} \cdot N \log_2(N) + 0.2454)$ ($R^2 = 0.9459$, $\text{MAE} = 0.0246\text{ s}$).
+
+### B. Stateful Guard Precedence (`CostAwarePolicyConfig` & `PolicyState`)
+When Iteration 6 stateful cost-aware guards are active (`cost_aware=true` or guard parameters supplied), confirmed performance degradation passes through four deterministic guardrails in strict order:
+1. **Cooldown Window (`COOLDOWN_ACTIVE` → `SKIP`):** Blocks retraining when fewer than `cooldown_batches` (default: `3`) full batches have elapsed since the previous retraining execution.
+2. **Persistence Filter (`TRANSIENT_DEGRADATION_WATCHLIST` → `WAIT`):** Requires at least `min_consecutive_degraded` (default: `2`) consecutive degraded batches; single-batch accuracy dips are held as transient blips, and healthy batches reset the streak to `0`.
+3. **Minimum Labeled Sample Volume (`INSUFFICIENT_LABELED_VOLUME` → `WAIT`):** Tracks cumulative new ground-truth labels via `src/data_engine/batch_generator.py` and requires at least `min_labeled_samples` (default: `500`).
+4. **Optional Proxy Cost Ceiling (`COST_BENEFIT_UNJUSTIFIED` → `SKIP`):** Skips retraining if an explicit `max_retrain_cost_usd` cap is configured and the projected proxy cost exceeds it.
+
+**Historical Batch Outcome (Cost-Aware Mode):**
+- **Batch 1** ($\Delta F_1 = +0.1930$, persistence `1/2`, 8,325 labeled samples) → `WAIT` (`TRANSIENT_DEGRADATION_WATCHLIST`)
+- **Batch 2** ($\Delta F_1 = +0.1690$, persistence `2/2`, 16,650 cumulative labeled samples) → `APPROVE_RETRAINING` (`SILENT_CONCEPT_DRIFT`, projected proxy `$0.000035`)
+
+### C. Cost-Aware API & Dashboard Ledger
+- `GET /api/cost/ledger` returns approved vs. avoided retraining counts, estimated proxy dollars approved/avoided, current persistence/cooldown/sample-volume state, and the calibrated scaling model.
+- `POST /api/batches/{batch_id}/predict` supports optional `cost_aware`, `min_consecutive_degraded`, `cooldown_batches`, `min_labeled_samples`, and `max_retrain_cost_usd` query parameters with full cache-aware re-evaluation and downstream state cascading without re-scoring.
+- Calling `POST /api/batches/{batch_id}/predict` without Iteration 6 query parameters preserves Iteration 5 stateless backward compatibility while attaching `cost_estimate` and `cost_ledger` metadata.
+
+---
+
+## 7. Setup, Execution, and Verification Commands
 
 ### Environment Setup
 ```bash
@@ -228,14 +269,14 @@ cd ..
 
 ### Running Automated Test Suite
 > [!NOTE]
-> **Test Inventory & Execution Accounting:** The test suite defines **232 static test functions** across 11 test modules. Through pytest parametrization, these expand to **263 collected test cases**, all of which passed in the latest reported full test run (`263 passed in 48.56s`). Tests were not rerun during this documentation task.
+> **Test Inventory & Execution Accounting:** The test suite defines **263 static test functions** across 12 test modules. Through pytest parametrization, these expand to **307 collected test cases**, all of which passed in the full verification run (`307 passed in 31.14s`).
 
 ```bash
-# Run complete test suite (263 collected test cases)
+# Run complete test suite (307 collected test cases)
 python -m pytest -v
 
-# Run focused policy, monitoring, and API tests
-python -m pytest tests/test_policy_gate.py tests/test_trainer.py tests/test_api.py -v
+# Run focused Iteration 6 cost-aware, policy, and API tests
+python -m pytest tests/test_pricing_proxy.py tests/test_policy_gate.py tests/test_batch_generator.py tests/test_api.py -v
 ```
 
 ### Running Backend API
@@ -246,9 +287,10 @@ uvicorn src.api.main:app --reload --port 8000
 Key Endpoints:
 - `GET  /api/health` — Service readiness check
 - `GET  /api/model/status` — Persisted champion model status on disk
-- `GET  /api/batches/summary` — Chronological partitions, baseline F1, and processed drift/performance telemetry
-- `POST /api/batches/{batch_id}/predict` — Scores batch, computes PSI & KS drift, evaluates performance, and runs retraining policy gate (supports optional `decay_threshold`, `drift_psi_threshold`, `stable_psi_threshold` query parameters)
-- `POST /api/batches/reset` — Atomically clears prediction, drift, performance, and policy in-memory caches
+- `GET  /api/batches/summary` — Chronological partitions, baseline F1, processed telemetry, and Iteration 6 `cost_ledger`
+- `GET  /api/cost/ledger` — Cumulative cost-aware governance ledger, stateful guard counters, and AWS `c5.xlarge` proxy assumptions
+- `POST /api/batches/{batch_id}/predict` — Scores batch, computes PSI & KS drift, evaluates performance, runs retraining policy gate, and computes proxy cost (supports Iteration 5 threshold params and Iteration 6 `cost_aware`, `min_consecutive_degraded`, `cooldown_batches`, `min_labeled_samples`, `max_retrain_cost_usd`)
+- `POST /api/batches/reset` — Atomically clears prediction, drift, performance, policy, and Iteration 6 cost ledger caches
 
 ### Running Frontend Dashboard
 ```bash
@@ -266,22 +308,24 @@ npm run build
 
 ---
 
-## 7. Current Implementation Status & Governance
+## 8. Current Implementation Status & Governance
 
 ### Completed Capabilities
-- [x] Strict chronological data validator and batch slicer with zero future-data leakage (`sample_freshretail_50k.csv`).
+- [x] Strict chronological data validator and batch slicer with zero future-data leakage and cumulative labeled sample tracking (`sample_freshretail_50k.csv`).
 - [x] Persisted champion baseline model (`models_store/model_v1.joblib`, SHA-256: `00ba70eca887144f1e8d862d10b5c1d27dbaf836ae19c71bf8eaae1605e8963a`).
 - [x] Reference-locked Population Stability Index (PSI) drift engine with epsilon smoothing and categorical exclusions.
 - [x] Continuous Kolmogorov–Smirnov (KS) two-sample test reporting statistic $D$ and asymptotic $p$-value.
 - [x] Supervised model performance monitoring engine tracking $F_1$, Precision, Recall, stockout rate, and signed $\Delta F_1$.
 - [x] Graceful degradation on unlabeled batches with strict JSON serialization (zero `NaN` or `Infinity`).
-- [x] Deterministic tri-state retraining policy gate (`src/cost_engine/policy_gate.py`) evaluating `APPROVE_RETRAINING`, `SKIP`, and `WAIT` actions with structured audit logging.
+- [x] Deterministic tri-state retraining policy gate (`src/cost_engine/policy_gate.py`) with Iteration 6 stateful persistence, cooldown, minimum labeled volume, and optional cost-cap guardrails.
+- [x] Cloud compute pricing proxy & empirically fitted $O(N \log_2 N)$ runtime scaling estimator (`src/cost_engine/pricing_proxy.py`, AWS `c5.xlarge` `$0.170/hr` proxy).
 - [x] Safe isolated candidate model training (`src/model_engine/trainer.py::train_candidate_model`) with champion overwrite protection and atomic staging.
-- [x] Atomic FastAPI cache orchestration with query threshold overrides and cached policy re-evaluation without re-scoring.
-- [x] Neumorphic React BatchSimulation dashboard with multi-signal telemetry matrix, performance panel, collapsible feature tables, and retraining policy decision cards.
-- [x] Automated test suite verified: 263 collected test cases passed in latest reported full pytest execution (across 232 static test functions in 11 test modules).
+- [x] Atomic FastAPI cache orchestration with threshold and Iteration 6 cost-aware overrides, cached state cascading, and `GET /api/cost/ledger`.
+- [x] Neumorphic React BatchSimulation dashboard with multi-signal telemetry matrix, retraining policy decision cards, and interactive Cost-Aware Compute Ledger.
+- [x] Automated test suite verified: 307 collected pytest cases passed in full execution (across 263 static test functions in 12 test modules).
 
 ### Current Limitations
 - **Candidate Quality Gate & Model Registry:** Automated candidate-versus-champion quality gate validation (`quality_gate.py`) is scheduled for **Iteration 7**, while the persistent model registry (`models_store/registry.json`) and instant rollback recovery (`registry.py`) are scheduled for **Iteration 8**, in accordance with `WORK_BREAKDOWN_AND_EXPERIMENT_GUIDE.md`.
-- **Advisory Retraining Guarantee:** Retraining policy approval certifies empirical justification under monitored signals, but cannot guarantee that training on recent data will restore predictive performance.
+- **Advisory Retraining & Recovery Hypothesis:** Retraining policy approval certifies empirical justification under monitored signals, and expected $F_1$ recovery is reported strictly as an upper-bound hypothesis rather than a guaranteed post-retraining gain.
+- **Estimated Cloud Proxy:** Monetary compute costs are estimated proxies derived from local runtime and reference hourly rate assumptions, not actual cloud provider bills.
 - **Client-Side Visual Verification:** Automated checks cover linting and production bundle compilation; live visual inspection requires manual user browser testing.

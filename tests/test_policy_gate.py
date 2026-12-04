@@ -698,3 +698,267 @@ class TestIntegrationWithActualMonitoringEngines:
         assert decision.signals.is_drift_detected is True
         assert decision.batch_id == 3
 
+
+class TestCostAwareStatefulPolicyGuards:
+    """Iteration 6 Stage 6B tests: persistence, cooldown, sample volume, and proxy cost checks."""
+
+    def test_single_batch_degradation_blip_returns_transient_watchlist(self):
+        """A single degraded batch with min_consecutive_degraded=2 returns WAIT."""
+        from src.cost_engine.policy_gate import (
+            CostAwarePolicyConfig,
+            PolicyState,
+            advance_policy_state,
+        )
+        from src.cost_engine.pricing_proxy import estimate_proxy_cost
+
+        drift = make_drift_report(max_psi=0.02, batch_id=1)
+        perf = make_perf_result(delta_f1=0.19, labels_available=True)
+        cost_est = estimate_proxy_cost(6.0)
+
+        state = PolicyState()
+        cost_cfg = CostAwarePolicyConfig(min_consecutive_degraded=2, cooldown_batches=3, min_labeled_samples=500)
+
+        decision = evaluate_retraining_policy(
+            drift_report=drift,
+            performance_result=perf,
+            policy_state=state,
+            cost_config=cost_cfg,
+            batch_labeled_samples=8325,
+            cost_estimate=cost_est,
+        )
+
+        assert decision.action == PolicyAction.WAIT
+        assert decision.rule_key == PolicyRuleKey.TRANSIENT_DEGRADATION_WATCHLIST
+        assert "transient" in decision.reason.lower()
+        assert decision.cost_analysis is not None
+        assert decision.cost_analysis.consecutive_degraded_before == 0
+        assert decision.cost_analysis.consecutive_degraded_after == 1
+        assert decision.cost_analysis.cost_estimate == cost_est
+
+        # Advance state and verify second consecutive degraded batch approves retraining
+        state_after_1 = advance_policy_state(state, decision, batch_labeled_samples=8325)
+        assert state_after_1.consecutive_degraded_batches == 1
+        assert state_after_1.cumulative_new_labeled_samples == 8325
+
+        drift_2 = make_drift_report(max_psi=0.05, batch_id=2)
+        perf_2 = make_perf_result(delta_f1=0.17, labels_available=True)
+        decision_2 = evaluate_retraining_policy(
+            drift_report=drift_2,
+            performance_result=perf_2,
+            policy_state=state_after_1,
+            cost_config=cost_cfg,
+            batch_labeled_samples=8325,
+            cost_estimate=cost_est,
+        )
+
+        assert decision_2.action == PolicyAction.APPROVE_RETRAINING
+        assert decision_2.rule_key == PolicyRuleKey.SILENT_CONCEPT_DRIFT
+        assert "Persistence verified (2/2" in decision_2.reason
+        assert "$0.0003" in decision_2.reason
+        assert decision_2.cost_analysis is not None
+        assert decision_2.cost_analysis.consecutive_degraded_after == 2
+        assert decision_2.cost_analysis.cumulative_labeled_samples_after == 16650
+
+    def test_healthy_batch_resets_persistence_counter(self):
+        """A healthy batch following a degraded blip resets consecutive_degraded_batches to 0."""
+        from src.cost_engine.policy_gate import (
+            CostAwarePolicyConfig,
+            PolicyState,
+            advance_policy_state,
+        )
+
+        cost_cfg = CostAwarePolicyConfig(min_consecutive_degraded=2)
+        state_1 = PolicyState(consecutive_degraded_batches=1, cumulative_new_labeled_samples=1000)
+
+        healthy_decision = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.02, batch_id=2),
+            performance_result=make_perf_result(delta_f1=0.02, labels_available=True),
+            policy_state=state_1,
+            cost_config=cost_cfg,
+            batch_labeled_samples=1000,
+        )
+        assert healthy_decision.action == PolicyAction.SKIP
+        assert healthy_decision.rule_key == PolicyRuleKey.SYSTEM_HEALTHY
+        assert healthy_decision.cost_analysis is not None
+        assert healthy_decision.cost_analysis.consecutive_degraded_after == 0
+
+        state_2 = advance_policy_state(state_1, healthy_decision, batch_labeled_samples=1000)
+        assert state_2.consecutive_degraded_batches == 0
+
+    def test_cooldown_blocks_retraining_until_window_expires(self):
+        """Cooldown rule blocks retraining for 3 full batches after retrain execution."""
+        from src.cost_engine.policy_gate import (
+            CostAwarePolicyConfig,
+            PolicyState,
+            advance_policy_state,
+        )
+
+        cost_cfg = CostAwarePolicyConfig(min_consecutive_degraded=1, cooldown_batches=3, min_labeled_samples=500)
+        # Simulate retrain just executed on batch 2 -> batches_since_last_retrain = 0
+        state = PolicyState(
+            consecutive_degraded_batches=0,
+            batches_since_last_retrain=0,
+            cumulative_new_labeled_samples=0,
+            last_retrain_batch_id=2,
+        )
+
+        # Batches 3, 4, 5 must be blocked by cooldown (0, 1, 2 < 3)
+        for batch_id, expected_remaining in [(3, 3), (4, 2), (5, 1)]:
+            dec = evaluate_retraining_policy(
+                drift_report=make_drift_report(max_psi=0.35, batch_id=batch_id),
+                performance_result=make_perf_result(delta_f1=0.25, labels_available=True),
+                policy_state=state,
+                cost_config=cost_cfg,
+                batch_labeled_samples=600,
+            )
+            assert dec.action == PolicyAction.SKIP
+            assert dec.rule_key == PolicyRuleKey.COOLDOWN_ACTIVE
+            assert dec.cost_analysis is not None
+            assert dec.cost_analysis.cooldown_active is True
+            assert dec.cost_analysis.cooldown_remaining_batches == expected_remaining
+            state = advance_policy_state(state, dec, batch_labeled_samples=600)
+
+        # Batch 6 (batches_since_last_retrain == 3) clears cooldown and approves
+        dec_6 = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.35, batch_id=6),
+            performance_result=make_perf_result(delta_f1=0.25, labels_available=True),
+            policy_state=state,
+            cost_config=cost_cfg,
+            batch_labeled_samples=600,
+        )
+        assert dec_6.action == PolicyAction.APPROVE_RETRAINING
+        assert dec_6.cost_analysis is not None
+        assert dec_6.cost_analysis.cooldown_active is False
+        assert dec_6.cost_analysis.cooldown_remaining_batches == 0
+
+    def test_insufficient_labeled_sample_volume_defers_retraining(self):
+        """Persistent degradation with cumulative labeled samples < 500 returns WAIT."""
+        from src.cost_engine.policy_gate import CostAwarePolicyConfig, PolicyState
+
+        cost_cfg = CostAwarePolicyConfig(min_consecutive_degraded=2, min_labeled_samples=500)
+        state = PolicyState(consecutive_degraded_batches=1, cumulative_new_labeled_samples=200)
+
+        dec_low = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.30, batch_id=2),
+            performance_result=make_perf_result(delta_f1=0.22, labels_available=True),
+            policy_state=state,
+            cost_config=cost_cfg,
+            batch_labeled_samples=250,  # cumulative = 450 < 500
+        )
+        assert dec_low.action == PolicyAction.WAIT
+        assert dec_low.rule_key == PolicyRuleKey.INSUFFICIENT_LABELED_VOLUME
+        assert "450" in dec_low.reason and "500" in dec_low.reason
+
+        dec_ok = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.30, batch_id=2),
+            performance_result=make_perf_result(delta_f1=0.22, labels_available=True),
+            policy_state=state,
+            cost_config=cost_cfg,
+            batch_labeled_samples=300,  # cumulative = 500 >= 500
+        )
+        assert dec_ok.action == PolicyAction.APPROVE_RETRAINING
+        assert dec_ok.rule_key == PolicyRuleKey.PERFORMANCE_DEGRADATION
+
+    def test_optional_max_retrain_cost_cap_skips_when_exceeded(self):
+        """If max_retrain_cost_usd is set and proxy cost exceeds it, return SKIP."""
+        from src.cost_engine.policy_gate import CostAwarePolicyConfig, PolicyState
+        from src.cost_engine.pricing_proxy import estimate_proxy_cost
+
+        cost_cfg = CostAwarePolicyConfig(
+            min_consecutive_degraded=1,
+            min_labeled_samples=100,
+            max_retrain_cost_usd=0.0010,
+        )
+        # 360 seconds at $0.17/hr = $0.0170 > $0.0010 cap
+        expensive_est = estimate_proxy_cost(360.0)
+        dec = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.35, batch_id=1),
+            performance_result=make_perf_result(delta_f1=0.25, labels_available=True),
+            policy_state=PolicyState(),
+            cost_config=cost_cfg,
+            batch_labeled_samples=500,
+            cost_estimate=expensive_est,
+        )
+        assert dec.action == PolicyAction.SKIP
+        assert dec.rule_key == PolicyRuleKey.COST_BENEFIT_UNJUSTIFIED
+
+    def test_missing_cost_estimate_reports_estimate_unavailable(self):
+        """Missing pricing estimate reports 'Estimate Unavailable' cleanly without crashing."""
+        from src.cost_engine.policy_gate import CostAwarePolicyConfig, PolicyState
+        from src.cost_engine.pricing_proxy import ESTIMATE_UNAVAILABLE_LABEL, estimate_proxy_cost
+
+        dec = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.02, batch_id=2),
+            performance_result=make_perf_result(delta_f1=0.20, labels_available=True),
+            policy_state=PolicyState(consecutive_degraded_batches=1, cumulative_new_labeled_samples=1000),
+            cost_config=CostAwarePolicyConfig(min_consecutive_degraded=2, min_labeled_samples=500),
+            batch_labeled_samples=1000,
+            cost_estimate=estimate_proxy_cost(None),
+        )
+        assert dec.action == PolicyAction.APPROVE_RETRAINING
+        assert ESTIMATE_UNAVAILABLE_LABEL in dec.reason
+        assert dec.cost_analysis is not None
+        assert dec.cost_analysis.cost_estimate is not None
+        assert dec.cost_analysis.cost_estimate.available is False
+
+    def test_unlabeled_batch_holds_persistence_counter_and_does_not_add_samples(self):
+        """Unlabeled batch emits WAIT without incrementing or resetting persistence streak."""
+        from src.cost_engine.policy_gate import (
+            CostAwarePolicyConfig,
+            PolicyState,
+            advance_policy_state,
+        )
+
+        state = PolicyState(consecutive_degraded_batches=1, cumulative_new_labeled_samples=800)
+        dec = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.35, batch_id=2),
+            performance_result=make_perf_result(delta_f1=None, labels_available=False),
+            policy_state=state,
+            cost_config=CostAwarePolicyConfig(min_consecutive_degraded=2),
+            batch_labeled_samples=500,
+        )
+        assert dec.action == PolicyAction.WAIT
+        assert dec.rule_key == PolicyRuleKey.UNLABELED_DRIFT
+        assert dec.cost_analysis is not None
+        assert dec.cost_analysis.consecutive_degraded_after == 1
+        assert dec.cost_analysis.cumulative_labeled_samples_after == 800
+
+        next_state = advance_policy_state(state, dec, batch_labeled_samples=500)
+        assert next_state.consecutive_degraded_batches == 1
+        assert next_state.cumulative_new_labeled_samples == 800
+
+    def test_advance_policy_state_resets_on_retrain_execution(self):
+        """When retrain_executed=True, persistence and sample volume reset and cooldown starts at 0."""
+        from src.cost_engine.policy_gate import PolicyState, advance_policy_state
+
+        prev = PolicyState(consecutive_degraded_batches=2, cumulative_new_labeled_samples=16650)
+        dec = evaluate_retraining_policy(
+            drift_report=make_drift_report(max_psi=0.05, batch_id=2),
+            performance_result=make_perf_result(delta_f1=0.17, labels_available=True),
+        )
+        after = advance_policy_state(prev, dec, batch_labeled_samples=8325, retrain_executed=True)
+        assert after.consecutive_degraded_batches == 0
+        assert after.batches_since_last_retrain == 0
+        assert after.cumulative_new_labeled_samples == 0
+        assert after.last_retrain_batch_id == 2
+
+    def test_cost_aware_config_and_state_validation_errors(self):
+        """Invalid Iteration 6 configuration or state values raise PolicyGateError."""
+        from src.cost_engine.policy_gate import CostAwarePolicyConfig, PolicyState
+
+        with pytest.raises(PolicyGateError):
+            CostAwarePolicyConfig(min_consecutive_degraded=0)
+        with pytest.raises(PolicyGateError):
+            CostAwarePolicyConfig(cooldown_batches=-1)
+        with pytest.raises(PolicyGateError):
+            CostAwarePolicyConfig(min_labeled_samples=-5)
+        with pytest.raises(PolicyGateError):
+            CostAwarePolicyConfig(max_retrain_cost_usd=-0.01)
+        with pytest.raises(PolicyGateError):
+            CostAwarePolicyConfig(max_retrain_cost_usd=float("nan"))
+        with pytest.raises(PolicyGateError):
+            PolicyState(consecutive_degraded_batches=-1)
+        with pytest.raises(PolicyGateError):
+            PolicyState(batches_since_last_retrain=-1)
+        with pytest.raises(PolicyGateError):
+            evaluate_retraining_policy(batch_labeled_samples=-10)

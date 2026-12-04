@@ -27,6 +27,11 @@ from enum import Enum
 import math
 from typing import Any, Optional
 
+from src.cost_engine.pricing_proxy import (
+    ESTIMATE_UNAVAILABLE_LABEL,
+    ComputeCostEstimate,
+)
+from src.data_engine.batch_generator import DEFAULT_MIN_LABELED_SAMPLES
 from src.monitoring.drift_detector import BatchDriftReport, DriftStatus
 from src.monitoring.performance import (
     DEFAULT_BASELINE_F1,
@@ -65,11 +70,21 @@ class PolicyRuleKey(str, Enum):
     UNLABELED_MODERATE_DRIFT = "UNLABELED_MODERATE_DRIFT"
     INSUFFICIENT_METRICS = "INSUFFICIENT_METRICS"
 
+    # Iteration 6: Cost-Aware Stateful Guards
+    TRANSIENT_DEGRADATION_WATCHLIST = "TRANSIENT_DEGRADATION_WATCHLIST"
+    COOLDOWN_ACTIVE = "COOLDOWN_ACTIVE"
+    INSUFFICIENT_LABELED_VOLUME = "INSUFFICIENT_LABELED_VOLUME"
+    COST_BENEFIT_UNJUSTIFIED = "COST_BENEFIT_UNJUSTIFIED"
+
 
 # Default thresholds matching monitoring engine constants
 DEFAULT_DECAY_THRESHOLD: float = PROVISIONAL_DECAY_THRESHOLD  # 0.15
 DEFAULT_STABLE_PSI_THRESHOLD: float = 0.10
 DEFAULT_DRIFT_PSI_THRESHOLD: float = 0.25
+
+# Iteration 6 cost-aware guard defaults
+DEFAULT_MIN_CONSECUTIVE_DEGRADED: int = 2
+DEFAULT_COOLDOWN_BATCHES: int = 3
 
 
 @dataclass(frozen=True)
@@ -95,6 +110,192 @@ class PolicyConfig:
                 f"drift_psi_threshold ({self.drift_psi_threshold}) must exceed "
                 f"stable_psi_threshold ({self.stable_psi_threshold})."
             )
+
+
+@dataclass(frozen=True)
+class CostAwarePolicyConfig:
+    """Configurable Iteration 6 stateful and economic guardrails for retraining decisions.
+
+    Attributes:
+        min_consecutive_degraded: Minimum consecutive degraded batches required before
+            approving retraining (persistence filter, default: 2).
+        cooldown_batches: Minimum full batches required between retraining executions (default: 3).
+        min_labeled_samples: Minimum cumulative new labeled samples required since baseline
+            or last retraining event (default: 500).
+        max_retrain_cost_usd: Optional proxy USD ceiling above which retraining is skipped.
+    """
+    min_consecutive_degraded: int = DEFAULT_MIN_CONSECUTIVE_DEGRADED
+    cooldown_batches: int = DEFAULT_COOLDOWN_BATCHES
+    min_labeled_samples: int = DEFAULT_MIN_LABELED_SAMPLES
+    max_retrain_cost_usd: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.min_consecutive_degraded, int)
+            or isinstance(self.min_consecutive_degraded, bool)
+            or self.min_consecutive_degraded < 1
+        ):
+            raise PolicyGateError(
+                f"min_consecutive_degraded must be an integer >= 1, got {self.min_consecutive_degraded}."
+            )
+        if (
+            not isinstance(self.cooldown_batches, int)
+            or isinstance(self.cooldown_batches, bool)
+            or self.cooldown_batches < 0
+        ):
+            raise PolicyGateError(
+                f"cooldown_batches must be a non-negative integer, got {self.cooldown_batches}."
+            )
+        if (
+            not isinstance(self.min_labeled_samples, int)
+            or isinstance(self.min_labeled_samples, bool)
+            or self.min_labeled_samples < 0
+        ):
+            raise PolicyGateError(
+                f"min_labeled_samples must be a non-negative integer, got {self.min_labeled_samples}."
+            )
+        if self.max_retrain_cost_usd is not None:
+            if (
+                isinstance(self.max_retrain_cost_usd, bool)
+                or not isinstance(self.max_retrain_cost_usd, (int, float))
+                or not math.isfinite(float(self.max_retrain_cost_usd))
+                or float(self.max_retrain_cost_usd) <= 0.0
+            ):
+                raise PolicyGateError(
+                    f"max_retrain_cost_usd must be a positive finite number or None, "
+                    f"got {self.max_retrain_cost_usd}."
+                )
+            object.__setattr__(self, "max_retrain_cost_usd", float(self.max_retrain_cost_usd))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert cost-aware policy configuration to a JSON-serializable dictionary."""
+        return {
+            "min_consecutive_degraded": self.min_consecutive_degraded,
+            "cooldown_batches": self.cooldown_batches,
+            "min_labeled_samples": self.min_labeled_samples,
+            "max_retrain_cost_usd": (
+                round(float(self.max_retrain_cost_usd), 6)
+                if self.max_retrain_cost_usd is not None
+                else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class PolicyState:
+    """Immutable sequential state tracked across chronological batches for Iteration 6 guards.
+
+    Attributes:
+        consecutive_degraded_batches: Count of consecutive degraded batches observed BEFORE
+            evaluating the current batch.
+        batches_since_last_retrain: Number of complete batches elapsed since the last retraining
+            execution, or None if no retraining has occurred since baseline.
+        cumulative_new_labeled_samples: Count of valid labeled samples accumulated since baseline
+            or last retraining BEFORE adding the current batch.
+        last_retrain_batch_id: Batch ID of the most recent retraining execution, if any.
+    """
+    consecutive_degraded_batches: int = 0
+    batches_since_last_retrain: Optional[int] = None
+    cumulative_new_labeled_samples: int = 0
+    last_retrain_batch_id: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.consecutive_degraded_batches, int)
+            or isinstance(self.consecutive_degraded_batches, bool)
+            or self.consecutive_degraded_batches < 0
+        ):
+            raise PolicyGateError(
+                f"consecutive_degraded_batches must be a non-negative integer, "
+                f"got {self.consecutive_degraded_batches}."
+            )
+        if self.batches_since_last_retrain is not None:
+            if (
+                not isinstance(self.batches_since_last_retrain, int)
+                or isinstance(self.batches_since_last_retrain, bool)
+                or self.batches_since_last_retrain < 0
+            ):
+                raise PolicyGateError(
+                    f"batches_since_last_retrain must be a non-negative integer or None, "
+                    f"got {self.batches_since_last_retrain}."
+                )
+        if (
+            not isinstance(self.cumulative_new_labeled_samples, int)
+            or isinstance(self.cumulative_new_labeled_samples, bool)
+            or self.cumulative_new_labeled_samples < 0
+        ):
+            raise PolicyGateError(
+                f"cumulative_new_labeled_samples must be a non-negative integer, "
+                f"got {self.cumulative_new_labeled_samples}."
+            )
+        if self.last_retrain_batch_id is not None:
+            if (
+                not isinstance(self.last_retrain_batch_id, int)
+                or isinstance(self.last_retrain_batch_id, bool)
+                or self.last_retrain_batch_id < 0
+            ):
+                raise PolicyGateError(
+                    f"last_retrain_batch_id must be a non-negative integer or None, "
+                    f"got {self.last_retrain_batch_id}."
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert policy state to a JSON-serializable dictionary."""
+        return {
+            "consecutive_degraded_batches": self.consecutive_degraded_batches,
+            "batches_since_last_retrain": self.batches_since_last_retrain,
+            "cumulative_new_labeled_samples": self.cumulative_new_labeled_samples,
+            "last_retrain_batch_id": self.last_retrain_batch_id,
+        }
+
+
+@dataclass(frozen=True)
+class CostAwareGuardSummary:
+    """Audit summary of Iteration 6 persistence, cooldown, sample volume, and proxy cost checks."""
+    cost_aware_enabled: bool
+    consecutive_degraded_before: int
+    consecutive_degraded_after: int
+    min_consecutive_degraded: int
+    cooldown_active: bool
+    cooldown_remaining_batches: int
+    cooldown_batches: int
+    batch_labeled_samples: int
+    cumulative_labeled_samples_after: int
+    min_labeled_samples: int
+    cost_estimate: Optional[ComputeCostEstimate] = None
+    max_retrain_cost_usd: Optional[float] = None
+    expected_f1_recovery_upper_bound: Optional[float] = None
+    recovery_hypothesis_note: str = (
+        "Expected F1 recovery is an upper-bound hypothesis based on observed decay "
+        "and does not guarantee post-retraining accuracy recovery."
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert guard summary to a strictly JSON-safe dictionary."""
+        return {
+            "cost_aware_enabled": self.cost_aware_enabled,
+            "consecutive_degraded_before": self.consecutive_degraded_before,
+            "consecutive_degraded_after": self.consecutive_degraded_after,
+            "min_consecutive_degraded": self.min_consecutive_degraded,
+            "cooldown_active": self.cooldown_active,
+            "cooldown_remaining_batches": self.cooldown_remaining_batches,
+            "cooldown_batches": self.cooldown_batches,
+            "batch_labeled_samples": self.batch_labeled_samples,
+            "cumulative_labeled_samples_after": self.cumulative_labeled_samples_after,
+            "min_labeled_samples": self.min_labeled_samples,
+            "cost_estimate": self.cost_estimate.to_dict() if self.cost_estimate is not None else None,
+            "max_retrain_cost_usd": (
+                round(float(self.max_retrain_cost_usd), 6)
+                if self.max_retrain_cost_usd is not None
+                else None
+            ),
+            "expected_f1_recovery_upper_bound": (
+                round(float(self.expected_f1_recovery_upper_bound), 4)
+                if self.expected_f1_recovery_upper_bound is not None
+                else None
+            ),
+            "recovery_hypothesis_note": self.recovery_hypothesis_note,
+        }
 
 
 @dataclass(frozen=True)
@@ -159,12 +360,15 @@ class PolicyDecision:
         reason: Human-readable audit justification string.
         signals: SignalSummary of evaluated monitoring telemetry.
         batch_id: Optional 1-indexed sequential batch identifier.
+        cost_analysis: Optional Iteration 6 CostAwareGuardSummary when stateful or
+            compute-cost metadata is supplied.
     """
     action: PolicyAction
     rule_key: PolicyRuleKey
     reason: str
     signals: SignalSummary
     batch_id: Optional[int] = None
+    cost_analysis: Optional[CostAwareGuardSummary] = None
 
     @property
     def is_retraining_approved(self) -> bool:
@@ -183,13 +387,16 @@ class PolicyDecision:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert decision to a JSON-serializable dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "action": self.action.value,
             "rule_key": self.rule_key.value,
             "reason": self.reason,
             "signals": self.signals.to_dict(),
             "batch_id": self.batch_id,
         }
+        if self.cost_analysis is not None:
+            payload["cost_analysis"] = self.cost_analysis.to_dict()
+        return payload
 
 
 def evaluate_retraining_policy(
@@ -200,12 +407,24 @@ def evaluate_retraining_policy(
     decay_threshold: Optional[float] = None,
     stable_psi_threshold: Optional[float] = None,
     drift_psi_threshold: Optional[float] = None,
+    policy_state: Optional[PolicyState] = None,
+    cost_config: Optional[CostAwarePolicyConfig] = None,
+    batch_labeled_samples: Optional[int] = None,
+    cost_estimate: Optional[ComputeCostEstimate] = None,
 ) -> PolicyDecision:
     """Evaluate monitoring telemetry against retraining policy rules.
 
-    Pure, deterministic gate implementing the cost-aware decision matrix.
-    Enforces documented precedence: verified performance degradation strictly takes
-    precedence over feature stability; missing labels are never treated as healthy.
+    Pure, deterministic gate implementing the multi-signal decision matrix and
+    optional Iteration 6 stateful cost-aware guards (persistence filter, cooldown
+    window, minimum labeled sample volume, and proxy compute cost ceiling).
+
+    Backward Compatibility:
+    - When `policy_state` and `cost_config` are both None, executes exact Iteration 5
+      stateless decision logic.
+    - When `policy_state` or `cost_config` is supplied, activates Iteration 6 stateful
+      guards on degraded batches in strict order:
+      Cooldown (SKIP) -> Persistence (WAIT) -> Minimum Labeled Volume (WAIT) ->
+      Optional Max Proxy Cost Cap (SKIP) -> APPROVE_RETRAINING.
 
     Args:
         drift_report: BatchDriftReport summarizing feature distribution stability, or None.
@@ -215,12 +434,17 @@ def evaluate_retraining_policy(
         decay_threshold: Optional float override for performance decay threshold.
         stable_psi_threshold: Optional float override for stable PSI threshold.
         drift_psi_threshold: Optional float override for material drift PSI threshold.
+        policy_state: Optional PolicyState prior to evaluating this batch (activates Iteration 6).
+        cost_config: Optional CostAwarePolicyConfig (activates Iteration 6).
+        batch_labeled_samples: Optional count of valid ground-truth labels in the current batch.
+        cost_estimate: Optional ComputeCostEstimate from pricing_proxy.py.
 
     Returns:
-        Immutable PolicyDecision containing action, rule key, audit reason, and signal summary.
+        Immutable PolicyDecision containing action, rule key, audit reason, signal summary,
+        and optional Iteration 6 cost_analysis.
 
     Raises:
-        PolicyGateError: If custom thresholds violate domain boundaries.
+        PolicyGateError: If custom thresholds or stateful inputs violate domain boundaries.
     """
     # 1. Resolve configuration thresholds
     if config is not None:
@@ -238,6 +462,20 @@ def evaluate_retraining_policy(
             stable_psi_threshold=stable_psi_threshold if stable_psi_threshold is not None else DEFAULT_STABLE_PSI_THRESHOLD,
             drift_psi_threshold=drift_psi_threshold if drift_psi_threshold is not None else DEFAULT_DRIFT_PSI_THRESHOLD,
         )
+
+    if batch_labeled_samples is not None:
+        if (
+            not isinstance(batch_labeled_samples, int)
+            or isinstance(batch_labeled_samples, bool)
+            or batch_labeled_samples < 0
+        ):
+            raise PolicyGateError(
+                f"batch_labeled_samples must be a non-negative integer or None, got {batch_labeled_samples}."
+            )
+
+    cost_aware_enabled = (policy_state is not None) or (cost_config is not None)
+    effective_state = policy_state if policy_state is not None else PolicyState()
+    effective_cost_cfg = cost_config if cost_config is not None else CostAwarePolicyConfig()
 
     # 2. Resolve batch ID
     resolved_batch_id: Optional[int] = batch_id
@@ -329,11 +567,137 @@ def evaluate_retraining_policy(
         moderate_features=tuple(moderate_features),
     )
 
+    # 6. Precompute Iteration 6 stateful guard metrics
+    resolved_batch_samples = (
+        batch_labeled_samples if (batch_labeled_samples is not None and labels_available) else 0
+    )
+    cumulative_samples_after = effective_state.cumulative_new_labeled_samples + resolved_batch_samples
+    cooldown_active = (
+        effective_state.batches_since_last_retrain is not None
+        and effective_state.batches_since_last_retrain < effective_cost_cfg.cooldown_batches
+    )
+    cooldown_remaining = (
+        effective_cost_cfg.cooldown_batches - effective_state.batches_since_last_retrain
+        if cooldown_active and effective_state.batches_since_last_retrain is not None
+        else 0
+    )
+    expected_recovery = (
+        max(0.0, float(delta_f1))
+        if (performance_valid and delta_f1 is not None)
+        else None
+    )
+
+    def _build_cost_summary(consecutive_after: int) -> Optional[CostAwareGuardSummary]:
+        if not cost_aware_enabled and cost_estimate is None:
+            return None
+        return CostAwareGuardSummary(
+            cost_aware_enabled=cost_aware_enabled,
+            consecutive_degraded_before=effective_state.consecutive_degraded_batches,
+            consecutive_degraded_after=consecutive_after,
+            min_consecutive_degraded=effective_cost_cfg.min_consecutive_degraded,
+            cooldown_active=cooldown_active,
+            cooldown_remaining_batches=cooldown_remaining,
+            cooldown_batches=effective_cost_cfg.cooldown_batches,
+            batch_labeled_samples=resolved_batch_samples,
+            cumulative_labeled_samples_after=cumulative_samples_after,
+            min_labeled_samples=effective_cost_cfg.min_labeled_samples,
+            cost_estimate=cost_estimate,
+            max_retrain_cost_usd=effective_cost_cfg.max_retrain_cost_usd,
+            expected_f1_recovery_upper_bound=expected_recovery,
+        )
+
+    def _format_cost_clause() -> str:
+        if cost_estimate is None or not cost_estimate.available:
+            return f"Estimated compute proxy cost: {ESTIMATE_UNAVAILABLE_LABEL}."
+        return (
+            f"Estimated compute proxy cost: {cost_estimate.formatted_cost} "
+            f"({cost_estimate.estimated_runtime_seconds:.2f}s @ "
+            f"${cost_estimate.assumption.hourly_rate_usd:.3f}/hr {cost_estimate.assumption.instance_type} proxy)."
+        )
+
     # =========================================================================
     # RULE 1: Confirmed performance degradation takes precedence over feature stability
     # =========================================================================
     if performance_valid and is_performance_degraded:
         assert delta_f1 is not None  # guaranteed by performance_valid
+        consecutive_after = effective_state.consecutive_degraded_batches + 1
+        cost_summary = _build_cost_summary(consecutive_after=consecutive_after)
+
+        if cost_aware_enabled:
+            # Guard A: Cooldown window blocks retraining between retrains
+            if cooldown_active:
+                return PolicyDecision(
+                    action=PolicyAction.SKIP,
+                    rule_key=PolicyRuleKey.COOLDOWN_ACTIVE,
+                    reason=(
+                        f"SKIP: Cooldown Active -- Performance degradation detected "
+                        f"(delta_F1={delta_f1:.4f} >= {cfg.decay_threshold:.4f}), but retraining is "
+                        f"blocked by cooldown policy ({effective_state.batches_since_last_retrain}/"
+                        f"{effective_cost_cfg.cooldown_batches} batches elapsed; "
+                        f"{cooldown_remaining} remaining). {_format_cost_clause()}"
+                    ),
+                    signals=signals,
+                    batch_id=resolved_batch_id,
+                    cost_analysis=cost_summary,
+                )
+
+            # Guard B: Persistence filter ignores transient single-batch dips
+            if consecutive_after < effective_cost_cfg.min_consecutive_degraded:
+                return PolicyDecision(
+                    action=PolicyAction.WAIT,
+                    rule_key=PolicyRuleKey.TRANSIENT_DEGRADATION_WATCHLIST,
+                    reason=(
+                        f"WAIT: Transient Degradation Watchlist -- Single/unconfirmed accuracy dip "
+                        f"detected (delta_F1={delta_f1:.4f} >= {cfg.decay_threshold:.4f}; "
+                        f"{consecutive_after}/{effective_cost_cfg.min_consecutive_degraded} consecutive "
+                        f"degraded batches). Transient blip ignored pending persistence confirmation. "
+                        f"{_format_cost_clause()}"
+                    ),
+                    signals=signals,
+                    batch_id=resolved_batch_id,
+                    cost_analysis=cost_summary,
+                )
+
+            # Guard C: Minimum cumulative labeled sample volume
+            if cumulative_samples_after < effective_cost_cfg.min_labeled_samples:
+                return PolicyDecision(
+                    action=PolicyAction.WAIT,
+                    rule_key=PolicyRuleKey.INSUFFICIENT_LABELED_VOLUME,
+                    reason=(
+                        f"WAIT: Insufficient Labeled Sample Volume -- Persistent degradation detected "
+                        f"(delta_F1={delta_f1:.4f}, {consecutive_after}/"
+                        f"{effective_cost_cfg.min_consecutive_degraded} consecutive batches), but "
+                        f"cumulative new labeled samples ({cumulative_samples_after}) is below the "
+                        f"minimum volume threshold ({effective_cost_cfg.min_labeled_samples}). "
+                        f"{_format_cost_clause()}"
+                    ),
+                    signals=signals,
+                    batch_id=resolved_batch_id,
+                    cost_analysis=cost_summary,
+                )
+
+            # Guard D: Optional proxy compute cost ceiling
+            if (
+                effective_cost_cfg.max_retrain_cost_usd is not None
+                and cost_estimate is not None
+                and cost_estimate.available
+                and cost_estimate.estimated_cost_usd is not None
+                and cost_estimate.estimated_cost_usd > effective_cost_cfg.max_retrain_cost_usd
+            ):
+                return PolicyDecision(
+                    action=PolicyAction.SKIP,
+                    rule_key=PolicyRuleKey.COST_BENEFIT_UNJUSTIFIED,
+                    reason=(
+                        f"SKIP: Cost-Benefit Unjustified -- Persistent degradation detected "
+                        f"(delta_F1={delta_f1:.4f}), but estimated compute proxy cost "
+                        f"({cost_estimate.formatted_cost}) exceeds configured ceiling "
+                        f"(${effective_cost_cfg.max_retrain_cost_usd:.4f})."
+                    ),
+                    signals=signals,
+                    batch_id=resolved_batch_id,
+                    cost_analysis=cost_summary,
+                )
+
         if is_drift_detected or is_moderate_drift:
             rule_key = PolicyRuleKey.PERFORMANCE_DEGRADATION
             drift_desc = (
@@ -371,18 +735,31 @@ def evaluate_retraining_policy(
                 f"Retraining approved."
             )
 
+        if cost_aware_enabled:
+            reason = (
+                f"{reason} Persistence verified ({consecutive_after}/"
+                f"{effective_cost_cfg.min_consecutive_degraded} consecutive batches; "
+                f"{cumulative_samples_after:,} labeled samples >= "
+                f"{effective_cost_cfg.min_labeled_samples:,}). {_format_cost_clause()}"
+            )
+
         return PolicyDecision(
             action=PolicyAction.APPROVE_RETRAINING,
             rule_key=rule_key,
             reason=reason,
             signals=signals,
             batch_id=resolved_batch_id,
+            cost_analysis=cost_summary,
         )
 
     # =========================================================================
     # RULE 2: Missing or insufficient performance evidence must never be treated as healthy
     # =========================================================================
     if not performance_valid:
+        # Unlabeled or invalid performance holds persistence streak without incrementing
+        cost_summary = _build_cost_summary(
+            consecutive_after=effective_state.consecutive_degraded_batches
+        )
         if not labels_available:
             if is_drift_detected:
                 rule_key = PolicyRuleKey.UNLABELED_DRIFT
@@ -436,13 +813,15 @@ def evaluate_retraining_policy(
             reason=reason,
             signals=signals,
             batch_id=resolved_batch_id,
+            cost_analysis=cost_summary,
         )
 
     # =========================================================================
     # PERFORMANCE IS VERIFIED HEALTHY (delta_f1 < cfg.decay_threshold)
-    # Now evaluate feature drift evidence:
+    # Healthy performance resets the consecutive degradation streak to 0.
     # =========================================================================
     assert delta_f1 is not None  # guaranteed by performance_valid
+    healthy_cost_summary = _build_cost_summary(consecutive_after=0)
 
     if not drift_valid:
         return PolicyDecision(
@@ -455,6 +834,7 @@ def evaluate_retraining_policy(
             ),
             signals=signals,
             batch_id=resolved_batch_id,
+            cost_analysis=healthy_cost_summary,
         )
 
     # RULE 4: Healthy performance + material feature drift -> SKIP (VIRTUAL_DRIFT)
@@ -476,6 +856,7 @@ def evaluate_retraining_policy(
             ),
             signals=signals,
             batch_id=resolved_batch_id,
+            cost_analysis=healthy_cost_summary,
         )
 
     # RULE 5: Healthy performance + moderate feature drift -> WAIT (MODERATE_DRIFT_WATCHLIST)
@@ -496,6 +877,7 @@ def evaluate_retraining_policy(
             ),
             signals=signals,
             batch_id=resolved_batch_id,
+            cost_analysis=healthy_cost_summary,
         )
 
     # RULE 3: Healthy performance + stable features -> SKIP (SYSTEM_HEALTHY)
@@ -515,4 +897,67 @@ def evaluate_retraining_policy(
         ),
         signals=signals,
         batch_id=resolved_batch_id,
+        cost_analysis=healthy_cost_summary,
+    )
+
+
+def advance_policy_state(
+    prev_state: PolicyState,
+    decision: PolicyDecision,
+    batch_labeled_samples: int = 0,
+    retrain_executed: bool = False,
+) -> PolicyState:
+    """Pure state transition advancing PolicyState after evaluating a chronological batch.
+
+    Args:
+        prev_state: PolicyState entering the evaluated batch.
+        decision: PolicyDecision emitted for the batch.
+        batch_labeled_samples: Count of valid ground-truth labels observed in the batch.
+        retrain_executed: Set True when retraining actually ran for this batch; resets
+            persistence streak, cumulative labeled samples, and sets cooldown counter to 0.
+
+    Returns:
+        New immutable PolicyState ready for the next chronological batch.
+    """
+    if (
+        not isinstance(batch_labeled_samples, int)
+        or isinstance(batch_labeled_samples, bool)
+        or batch_labeled_samples < 0
+    ):
+        raise PolicyGateError(
+            f"batch_labeled_samples must be a non-negative integer, got {batch_labeled_samples}."
+        )
+
+    if retrain_executed:
+        return PolicyState(
+            consecutive_degraded_batches=0,
+            batches_since_last_retrain=0,
+            cumulative_new_labeled_samples=0,
+            last_retrain_batch_id=decision.batch_id,
+        )
+
+    next_batches_since = (
+        prev_state.batches_since_last_retrain + 1
+        if prev_state.batches_since_last_retrain is not None
+        else None
+    )
+    added_samples = batch_labeled_samples if decision.signals.labels_available else 0
+    next_cumulative = prev_state.cumulative_new_labeled_samples + added_samples
+
+    if decision.cost_analysis is not None:
+        next_consecutive = decision.cost_analysis.consecutive_degraded_after
+    elif decision.signals.labels_available and decision.signals.delta_f1 is not None:
+        next_consecutive = (
+            prev_state.consecutive_degraded_batches + 1
+            if decision.signals.is_performance_degraded
+            else 0
+        )
+    else:
+        next_consecutive = prev_state.consecutive_degraded_batches
+
+    return PolicyState(
+        consecutive_degraded_batches=next_consecutive,
+        batches_since_last_retrain=next_batches_since,
+        cumulative_new_labeled_samples=next_cumulative,
+        last_retrain_batch_id=prev_state.last_retrain_batch_id,
     )

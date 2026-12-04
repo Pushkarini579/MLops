@@ -11,7 +11,7 @@ sequential chronological evaluation batches:
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 import pandas as pd
 
 from src.data_engine.temporal import (
@@ -26,6 +26,8 @@ from src.data_engine.validator import (
     DEFAULT_FEATURE_COLUMNS,
     DEFAULT_TARGET_COLUMN,
 )
+
+DEFAULT_MIN_LABELED_SAMPLES: int = 500
 
 
 class BatchGenerationError(ValueError):
@@ -199,3 +201,76 @@ def generate_chronological_batches(
         )
 
     return reference_df, batches
+
+
+def count_labeled_samples(y: Optional[pd.Series]) -> int:
+    """Count valid non-null ground-truth labels in a batch target series.
+
+    Args:
+        y: Target pandas Series (or sequence/None) containing ground-truth labels.
+
+    Returns:
+        Non-negative integer count of non-null observed labels (0 when y is None or empty).
+    """
+    if y is None:
+        return 0
+    if isinstance(y, pd.Series):
+        return int(y.notna().sum())
+    series = pd.Series(list(y))
+    return int(series.notna().sum())
+
+
+def compute_cumulative_labeled_samples(
+    batches: Sequence[BatchSlice],
+    last_retrain_batch_id: Optional[int] = None,
+    up_to_batch_id: Optional[int] = None,
+) -> int:
+    """Compute cumulative new labeled samples accumulated since the last retraining event.
+
+    Counts non-null ground-truth labels strictly after `last_retrain_batch_id` (if given)
+    and up to and including `up_to_batch_id` (if given).
+
+    Args:
+        batches: Sequence of chronological BatchSlice objects.
+        last_retrain_batch_id: Batch ID of the most recent retraining event, or None if never retrained.
+        up_to_batch_id: Optional upper inclusive batch ID bound.
+
+    Returns:
+        Total count of new labeled observations accumulated in the window.
+    """
+    if last_retrain_batch_id is not None:
+        if not isinstance(last_retrain_batch_id, int) or isinstance(last_retrain_batch_id, bool) or last_retrain_batch_id < 0:
+            raise BatchGenerationError(
+                f"last_retrain_batch_id must be a non-negative integer or None, got {last_retrain_batch_id}."
+            )
+    if up_to_batch_id is not None:
+        if not isinstance(up_to_batch_id, int) or isinstance(up_to_batch_id, bool) or up_to_batch_id < 0:
+            raise BatchGenerationError(
+                f"up_to_batch_id must be a non-negative integer or None, got {up_to_batch_id}."
+            )
+
+    total_labeled = 0
+    for batch in batches:
+        b_id = batch.metadata.batch_id
+        if last_retrain_batch_id is not None and b_id <= last_retrain_batch_id:
+            continue
+        if up_to_batch_id is not None and b_id > up_to_batch_id:
+            continue
+        total_labeled += count_labeled_samples(getattr(batch, "y", None))
+    return total_labeled
+
+
+def is_sample_volume_sufficient(
+    cumulative_labeled_samples: int,
+    min_labeled_samples: int = DEFAULT_MIN_LABELED_SAMPLES,
+) -> bool:
+    """Return True if accumulated labeled sample count meets or exceeds minimum retraining volume."""
+    if not isinstance(min_labeled_samples, int) or isinstance(min_labeled_samples, bool) or min_labeled_samples < 0:
+        raise BatchGenerationError(
+            f"min_labeled_samples must be a non-negative integer, got {min_labeled_samples}."
+        )
+    if not isinstance(cumulative_labeled_samples, int) or isinstance(cumulative_labeled_samples, bool) or cumulative_labeled_samples < 0:
+        raise BatchGenerationError(
+            f"cumulative_labeled_samples must be a non-negative integer, got {cumulative_labeled_samples}."
+        )
+    return cumulative_labeled_samples >= min_labeled_samples

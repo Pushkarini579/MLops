@@ -18,6 +18,9 @@ import {
   Info,
   ChevronDown,
   ChevronUp,
+  DollarSign,
+  Sliders,
+  Cpu,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
 import { getBatchesSummary, predictBatch, resetBatches } from '../services/api';
@@ -243,6 +246,28 @@ function formatRuleKey(ruleKey) {
 }
 
 /**
+ * Resolves styled badge classes for Iteration 5 & Iteration 6 rule keys.
+ */
+function getRuleKeyBadgeClasses(ruleKey) {
+  switch (ruleKey) {
+    case 'TRANSIENT_DEGRADATION_WATCHLIST':
+    case 'INSUFFICIENT_LABELED_VOLUME':
+      return 'bg-[#FEF4E6] text-[#D97706] border border-[#F59E0B]/30';
+    case 'COOLDOWN_ACTIVE':
+    case 'COST_BENEFIT_UNJUSTIFIED':
+      return 'bg-[#EEF2FF] text-[#4F46E5] border border-[#6366F1]/30';
+    case 'PERFORMANCE_DEGRADATION':
+    case 'SILENT_CONCEPT_DRIFT':
+      return 'bg-[#FDECEE] text-[#F16B7A] border border-[#F16B7A]/30';
+    case 'SYSTEM_HEALTHY':
+    case 'VIRTUAL_DRIFT':
+      return 'bg-[#E6F8F0] text-[#20B981] border border-[#20B981]/30';
+    default:
+      return 'bg-[#EEF3F8] text-[#526581] border border-[#DFE7F1]';
+  }
+}
+
+/**
  * Formats numeric PSI values safely.
  */
 function formatPsiValue(psi) {
@@ -295,6 +320,29 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
   const [actionMessage, setActionMessage] = useState(null);
   const [expandedExcluded, setExpandedExcluded] = useState({});
 
+  // Iteration 6 Cost-Aware Policy Guard Controls
+  const [costAwareEnabled, setCostAwareEnabled] = useState(true);
+  const [minConsecutiveDegraded, setMinConsecutiveDegraded] = useState(2);
+  const [cooldownBatches, setCooldownBatches] = useState(3);
+  const [minLabeledSamples, setMinLabeledSamples] = useState(500);
+  const [maxRetrainCostUsd, setMaxRetrainCostUsd] = useState('');
+
+  const buildPolicyQueryOptions = () => {
+    if (!costAwareEnabled) {
+      return { cost_aware: false };
+    }
+    const opts = {
+      cost_aware: true,
+      min_consecutive_degraded: Number(minConsecutiveDegraded),
+      cooldown_batches: Number(cooldownBatches),
+      min_labeled_samples: Number(minLabeledSamples),
+    };
+    if (maxRetrainCostUsd !== '' && !Number.isNaN(Number(maxRetrainCostUsd))) {
+      opts.max_retrain_cost_usd = Number(maxRetrainCostUsd);
+    }
+    return opts;
+  };
+
   const toggleExcluded = (batchId) => {
     setExpandedExcluded((prev) => ({
       ...prev,
@@ -330,7 +378,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
 
     const batchToProcess = summary.next_batch_id;
     try {
-      const response = await predictBatch(batchToProcess);
+      const response = await predictBatch(batchToProcess, buildPolicyQueryOptions());
       const driftSummary = response.drift
         ? ` • Feature Drift: ${
             response.drift.overall_status === 'stable'
@@ -348,15 +396,45 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
       const policySummary = response.policy
         ? ` • Policy: ${response.policy.action} (${formatRuleKey(response.policy.rule_key)})`
         : '';
+      const costSummary = response.cost_estimate
+        ? ` • Proxy Cost: ${response.cost_estimate.formatted_cost || 'Estimate Unavailable'}`
+        : '';
 
       setActionMessage(
         response.already_processed
           ? `Batch ${batchToProcess} was already evaluated. Retrieved cached prediction, drift, performance, and policy telemetry.`
-          : `Batch ${batchToProcess} evaluated successfully (${response.result.start_date} to ${response.result.end_date})${driftSummary}${perfSummary}${policySummary}.`
+          : `Batch ${batchToProcess} evaluated successfully (${response.result.start_date} to ${response.result.end_date})${driftSummary}${perfSummary}${policySummary}${costSummary}.`
       );
       // Refresh summary to reflect updated state
       const updatedSummary = await getBatchesSummary();
       setSummary(updatedSummary);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function handleReevaluateCachedBatches() {
+    if (!summary || processing) return;
+    const processedBatches = (summary.batches || []).filter((b) => b.status === 'processed');
+    if (processedBatches.length === 0) return;
+
+    setProcessing(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const opts = buildPolicyQueryOptions();
+      for (const b of processedBatches) {
+        await predictBatch(b.batch_id, opts);
+      }
+      const updatedSummary = await getBatchesSummary();
+      setSummary(updatedSummary);
+      setActionMessage(
+        `Re-evaluated ${processedBatches.length} cached batch(es) under ${
+          costAwareEnabled ? 'Cost-Aware Policy Guards (Iteration 6)' : 'Stateless Policy (Iteration 5)'
+        } without re-running model inference.`
+      );
     } catch (err) {
       setError(err.message);
     } finally {
@@ -370,7 +448,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
       setProcessing(true);
       setError(null);
       await resetBatches();
-      setActionMessage('Batch simulation stream has been reset. Ready to evaluate from Batch 1.');
+      setActionMessage('Batch simulation stream and cost-aware ledger have been reset. Ready to evaluate from Batch 1.');
       const updatedSummary = await getBatchesSummary();
       setSummary(updatedSummary);
     } catch (err) {
@@ -608,6 +686,190 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Iteration 6: Cost-Aware Decision Engine & Compute Ledger */}
+          <div className="neu-card rounded-3xl p-6 sm:p-7 space-y-5">
+            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center pb-4 border-b border-[#DFE7F1]">
+              <div className="flex items-center gap-3">
+                <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-[#E6F8F0] text-[#20B981]">
+                  <DollarSign className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-[#14213D]">
+                    Cost-Aware Decision Engine &amp; Compute Ledger
+                  </h2>
+                  <p className="text-[11px] text-[#7A8B9E]">
+                    Persistence filtering, cooldown windows, minimum labeled sample volume, and AWS c5.xlarge ($0.170/hr) proxy cost estimation
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCostAwareEnabled((prev) => !prev)}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[11px] font-bold border transition-all cursor-pointer ${
+                    costAwareEnabled
+                      ? 'bg-[#E6F8F0] text-[#20B981] border-[#20B981]/30'
+                      : 'bg-[#EEF3F8] text-[#526581] border-[#DFE7F1]'
+                  }`}
+                >
+                  <Sliders className="h-3 w-3" />
+                  <span>{costAwareEnabled ? 'Cost-Aware Guards: ON (Iter 6)' : 'Stateless Policy Mode (Iter 5)'}</span>
+                </button>
+
+                {processedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleReevaluateCachedBatches}
+                    disabled={processing}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#2878E5] px-3 py-1.5 text-[11px] font-bold text-white shadow-sm hover:bg-[#1E6FD9] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${processing ? 'animate-spin' : ''}`} />
+                    <span>Apply to Cached Batches</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Guard Configuration Controls */}
+            {costAwareEnabled && (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                <label className="neu-inset rounded-xl p-3 block">
+                  <span className="text-[#7A8B9E] text-[11px] block">Persistence (Consecutive Batches)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={minConsecutiveDegraded}
+                    onChange={(e) => setMinConsecutiveDegraded(Math.max(1, Number(e.target.value) || 1))}
+                    className="mt-1 w-full rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 font-bold text-[#14213D] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#2878E5]"
+                  />
+                </label>
+
+                <label className="neu-inset rounded-xl p-3 block">
+                  <span className="text-[#7A8B9E] text-[11px] block">Cooldown Window (Batches)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={cooldownBatches}
+                    onChange={(e) => setCooldownBatches(Math.max(0, Number(e.target.value) || 0))}
+                    className="mt-1 w-full rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 font-bold text-[#14213D] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#2878E5]"
+                  />
+                </label>
+
+                <label className="neu-inset rounded-xl p-3 block">
+                  <span className="text-[#7A8B9E] text-[11px] block">Min New Labeled Samples</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={minLabeledSamples}
+                    onChange={(e) => setMinLabeledSamples(Math.max(0, Number(e.target.value) || 0))}
+                    className="mt-1 w-full rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 font-bold text-[#14213D] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#2878E5]"
+                  />
+                </label>
+
+                <label className="neu-inset rounded-xl p-3 block">
+                  <span className="text-[#7A8B9E] text-[11px] block">Optional Proxy Cost Cap ($)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.0001"
+                    placeholder="No Cap"
+                    value={maxRetrainCostUsd}
+                    onChange={(e) => setMaxRetrainCostUsd(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[#DFE7F1] bg-white px-2.5 py-1 font-bold text-[#14213D] tabular-nums placeholder:text-[#A0B0C0] placeholder:font-normal focus:outline-none focus:ring-1 focus:ring-[#2878E5]"
+                  />
+                </label>
+              </div>
+            )}
+
+            {/* Live Cost-Aware Ledger Metrics */}
+            {summary.cost_ledger && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+                  <div className="neu-inset rounded-xl p-3">
+                    <span className="text-[#7A8B9E] block text-[11px]">Next Retrain Proxy</span>
+                    <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                      {summary.cost_ledger.next_retrain_estimate?.available
+                        ? summary.cost_ledger.next_retrain_estimate.formatted_cost
+                        : 'Estimate Unavailable'}
+                    </span>
+                    <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                      {summary.cost_ledger.next_retrain_estimate?.available
+                        ? `~${formatFloatValue(summary.cost_ledger.next_retrain_estimate.estimated_runtime_seconds, 2)}s (${summary.cost_ledger.accumulated_training_rows?.toLocaleString()} rows)`
+                        : 'Runtime unavailable'}
+                    </span>
+                  </div>
+
+                  <div className="neu-inset rounded-xl p-3">
+                    <span className="text-[#7A8B9E] block text-[11px]">Retrains Approved</span>
+                    <span className="font-bold text-[#F16B7A] tabular-nums text-sm">
+                      {summary.cost_ledger.approved_retrains}
+                    </span>
+                    <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                      Est. Proxy: {summary.cost_ledger.formatted_approved_cost || '$0.0000'}
+                    </span>
+                  </div>
+
+                  <div className="neu-inset rounded-xl p-3">
+                    <span className="text-[#7A8B9E] block text-[11px]">Avoided / Deferred</span>
+                    <span className="font-bold text-[#20B981] tabular-nums text-sm">
+                      {summary.cost_ledger.avoided_retrains}
+                    </span>
+                    <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                      Proxy Avoided: {summary.cost_ledger.formatted_avoided_cost || '$0.0000'}
+                    </span>
+                  </div>
+
+                  <div className="neu-inset rounded-xl p-3">
+                    <span className="text-[#7A8B9E] block text-[11px]">Persistence Streak</span>
+                    <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                      {summary.cost_ledger.current_state?.consecutive_degraded_batches ?? 0} / {minConsecutiveDegraded}
+                    </span>
+                    <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                      Consecutive degraded
+                    </span>
+                  </div>
+
+                  <div className="neu-inset rounded-xl p-3">
+                    <span className="text-[#7A8B9E] block text-[11px]">Cooldown State</span>
+                    <span className="font-bold text-[#20B981] tabular-nums text-sm">
+                      {summary.cost_ledger.current_state?.batches_since_last_retrain === null ||
+                      summary.cost_ledger.current_state?.batches_since_last_retrain === undefined
+                        ? 'Clear'
+                        : summary.cost_ledger.current_state.batches_since_last_retrain < cooldownBatches
+                        ? `Active (${cooldownBatches - summary.cost_ledger.current_state.batches_since_last_retrain} left)`
+                        : 'Clear'}
+                    </span>
+                    <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                      Window: {cooldownBatches} batches
+                    </span>
+                  </div>
+
+                  <div className="neu-inset rounded-xl p-3">
+                    <span className="text-[#7A8B9E] block text-[11px]">Cumulative Labels</span>
+                    <span className="font-bold text-[#2878E5] tabular-nums text-sm">
+                      {(summary.cost_ledger.current_state?.cumulative_new_labeled_samples ?? 0).toLocaleString()}
+                    </span>
+                    <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                      Min required: {minLabeledSamples.toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#F0F5FA] p-3 text-[11px] border border-[#DCE6F2] flex items-start gap-2">
+                  <Cpu className="h-3.5 w-3.5 text-[#2878E5] shrink-0 mt-0.5" />
+                  <p className="text-[#526581] leading-relaxed">
+                    <strong className="text-[#14213D]">Estimated Cloud Proxy ({summary.cost_ledger.pricing_assumption?.instance_type || 'AWS c5.xlarge'} @ ${summary.cost_ledger.pricing_assumption?.hourly_rate_usd?.toFixed(3) || '0.170'}/hr):</strong>{' '}
+                    {summary.cost_ledger.pricing_assumption?.disclaimer || 'Monetary figures represent estimated compute proxies derived from empirical O(N log N) scaling, not actual cloud invoices.'}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Sequential Evaluation Batches */}
@@ -1005,7 +1267,11 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                                     <PIcon className="h-3.5 w-3.5" />
                                     <span>Action: {pCfg.actionBadge}</span>
                                   </span>
-                                  <span className="rounded-full bg-[#EEF3F8] px-2.5 py-0.5 text-[10px] font-semibold text-[#526581]">
+                                  <span
+                                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${getRuleKeyBadgeClasses(
+                                      batch.policy.rule_key
+                                    )}`}
+                                  >
                                     {formatRuleKey(batch.policy.rule_key)}
                                   </span>
                                 </div>
@@ -1129,12 +1395,72 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                               </div>
                             </div>
 
+                            {/* Iteration 6 Cost-Aware Guard & Proxy Compute Telemetry Strip */}
+                            {(batch.policy.cost_analysis || batch.cost_estimate) && (
+                              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs pt-1">
+                                <div className="neu-inset rounded-xl p-3">
+                                  <span className="text-[#7A8B9E] block text-[11px]">Projected Proxy Cost</span>
+                                  <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                    {(batch.policy.cost_analysis?.cost_estimate || batch.cost_estimate)?.available
+                                      ? (batch.policy.cost_analysis?.cost_estimate || batch.cost_estimate).formatted_cost
+                                      : 'Estimate Unavailable'}
+                                  </span>
+                                  <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                    {(batch.policy.cost_analysis?.cost_estimate || batch.cost_estimate)?.available
+                                      ? `~${formatFloatValue((batch.policy.cost_analysis?.cost_estimate || batch.cost_estimate).estimated_runtime_seconds, 2)}s • Estimated Proxy`
+                                      : 'Rate or runtime missing'}
+                                  </span>
+                                </div>
+
+                                <div className="neu-inset rounded-xl p-3">
+                                  <span className="text-[#7A8B9E] block text-[11px]">Persistence Counter</span>
+                                  <span className="font-bold text-[#14213D] tabular-nums text-sm">
+                                    {batch.policy.cost_analysis
+                                      ? `${batch.policy.cost_analysis.consecutive_degraded_after} / ${batch.policy.cost_analysis.min_consecutive_degraded}`
+                                      : 'Stateless'}
+                                  </span>
+                                  <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                    {batch.policy.cost_analysis?.cost_aware_enabled
+                                      ? 'Cost-Aware Guard Active'
+                                      : 'Iter 5 Stateless Mode'}
+                                  </span>
+                                </div>
+
+                                <div className="neu-inset rounded-xl p-3">
+                                  <span className="text-[#7A8B9E] block text-[11px]">Labeled Volume</span>
+                                  <span className="font-bold text-[#2878E5] tabular-nums text-sm">
+                                    {batch.policy.cost_analysis
+                                      ? batch.policy.cost_analysis.cumulative_labeled_samples_after?.toLocaleString()
+                                      : '—'}
+                                  </span>
+                                  <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                    {batch.policy.cost_analysis
+                                      ? `Floor: ${batch.policy.cost_analysis.min_labeled_samples?.toLocaleString()} samples`
+                                      : 'Volume guard inactive'}
+                                  </span>
+                                </div>
+
+                                <div className="neu-inset rounded-xl p-3">
+                                  <span className="text-[#7A8B9E] block text-[11px]">Max Recovery Hypothesis</span>
+                                  <span className="font-bold text-[#20B981] tabular-nums text-sm">
+                                    {batch.policy.cost_analysis?.expected_f1_recovery_upper_bound !== null &&
+                                    batch.policy.cost_analysis?.expected_f1_recovery_upper_bound !== undefined
+                                      ? `≤ +${formatFloatValue(batch.policy.cost_analysis.expected_f1_recovery_upper_bound, 4)}`
+                                      : 'N/A'}
+                                  </span>
+                                  <span className="text-[10px] text-[#7A8B9E] block mt-0.5">
+                                    Upper-bound ΔF1 (not guaranteed)
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+
                             {/* Governance Disclaimer Note */}
                             <div className="rounded-xl bg-[#F0F5FA] p-3 text-[11px] border border-[#DCE6F2] flex items-start gap-2">
                               <Info className="h-3.5 w-3.5 text-[#2878E5] shrink-0 mt-0.5" />
                               <p className="text-[#526581] leading-relaxed">
                                 <strong className="text-[#14213D]">Policy Recommendation Only:</strong> The policy gate emits an auditable recommendation based on runtime telemetry.
-                                Approval does not immediately trigger candidate model training, and skipping does not claim realized compute savings until downstream automated execution pipelines are engaged.
+                                Approval does not immediately trigger candidate model training, and dollar amounts are estimated cloud compute proxies (AWS c5.xlarge @ $0.170/hr) rather than actual cloud bills.
                               </p>
                             </div>
                           </div>
