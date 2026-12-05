@@ -316,7 +316,7 @@ class TestTrainAndGateOrchestration:
             n_jobs=1,
         )
 
-        assert cand_path.is_file()
+        assert Path(train_res.model_path).is_file()
         assert _sha256(champ_path) == champ_hash_before
         assert gate_res.decision == QualityGateStatus.PROMOTED
         assert gate_res.f1_delta >= 0.03
@@ -324,4 +324,4 @@ class TestTrainAndGateOrchestration:
         assert gate_res.training_profile is not None
         assert gate_res.training_cost_estimate is not None
         assert gate_res.training_cost_estimate["is_proxy"] is True
-        assert load_trained_model(cand_path) is not None
+        assert load_trained_model(train_res.model_path) is not None

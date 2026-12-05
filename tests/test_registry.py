@@ -11,6 +11,7 @@ Verifies:
 """
 
 import json
+import hashlib
 from pathlib import Path
 import joblib
 import numpy as np
@@ -63,6 +64,9 @@ def _make_gate_result(decision: QualityGateStatus, candidate_path: Path) -> Qual
         champion_preserved=not is_prom,
         config=QualityGateConfig(),
         candidate_path=str(candidate_path),
+        candidate_sha256=hashlib.sha256(candidate_path.read_bytes()).hexdigest(),
+        champion_sha256=hashlib.sha256((candidate_path.parent / "model_v1.joblib").read_bytes()).hexdigest(),
+        champion_version="v1",
     )
 
 
@@ -166,8 +170,8 @@ class TestInstantRollbackAndPostDeploymentHealth:
         reg.ensure_baseline_registered(baseline_artifact_path=v1_bin)
         reg.promote_validated_candidate(_make_gate_result(QualityGateStatus.PROMOTED, v2_bin))
 
-        # Remove v1 binary to simulate missing artifact failure mode
-        v1_bin.unlink()
+        # Remove the registered snapshot, not the mutable baseline seed.
+        Path(reg.list_versions()[0].artifact_path).unlink()
         with pytest.raises(RegistryError, match="artifact binary missing"):
             reg.rollback_model(target_version="v1")
 

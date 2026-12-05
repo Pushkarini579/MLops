@@ -10,6 +10,8 @@ Trains, evaluates, and persists the baseline Random Forest stockout classifier:
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import sklearn
 import os
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -19,6 +21,7 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import f1_score, precision_score, recall_score
 
+from src.model_engine.metadata import dataframe_fingerprint
 from src.cost_engine.profiler import ProfileResult, profile_execution
 from src.data_engine.validator import (
     DEFAULT_DATE_COLUMN,
@@ -84,6 +87,7 @@ class TrainResult:
     val_row_count: int
     train_class_balance: dict[int, int]
     val_class_balance: dict[int, int]
+    evaluation_metadata: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return pure JSON-compatible dictionary of metrics, telemetry, and metadata.
@@ -92,6 +96,7 @@ class TrainResult:
         """
         return {
             "model_path": self.model_path,
+            "evaluation_metadata": self.evaluation_metadata,
             "metrics": {k: float(v) for k, v in self.metrics.items()},
             "profile": self.profile.to_dict(),
             "feature_names": list(self.feature_names),
@@ -309,6 +314,22 @@ def _fit_evaluate_and_persist(
     # 7. Evaluate on held-out validation split
     metrics = evaluate_model(model, X_val, y_val, pos_label=1)
 
+    # Evidence travels inside the serialized estimator, so its artifact digest binds
+    # the measured metrics, dataset identity and exact chronological windows.
+    evaluation_metadata = {
+        "schema_version": 1, "source": "chronological_holdout",
+        "measured_at": datetime.now(timezone.utc).isoformat(),
+        "metrics": dict(metrics), "dataset_sha256": dataframe_fingerprint(df),
+        "train_dates": [str(train_df[date_column].min()), str(train_df[date_column].max())],
+        "validation_dates": [str(val_df[date_column].min()), str(val_df[date_column].max())],
+        "train_rows": len(train_df), "validation_rows": len(val_df),
+        "features": features, "target": target_column,
+        "training_config": {"random_state": random_state, "n_estimators": n_estimators,
+                            "class_weight": "balanced", "val_ratio": val_ratio},
+        "sklearn_version": sklearn.__version__,
+    }
+    model.smartretrain_evaluation_ = evaluation_metadata
+
     # 8. Serialize trained model artifact
     if output_path_obj.parent:
         os.makedirs(output_path_obj.parent, exist_ok=True)
@@ -347,6 +368,7 @@ def _fit_evaluate_and_persist(
         val_row_count=len(val_df),
         train_class_balance=train_class_counts,
         val_class_balance=val_class_counts,
+        evaluation_metadata=evaluation_metadata,
     )
 
 

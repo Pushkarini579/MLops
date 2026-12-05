@@ -34,7 +34,6 @@ from src.cost_engine.pricing_proxy import (
 from src.data_engine.batch_generator import DEFAULT_MIN_LABELED_SAMPLES
 from src.monitoring.drift_detector import BatchDriftReport, DriftStatus
 from src.monitoring.performance import (
-    DEFAULT_BASELINE_F1,
     PROVISIONAL_DECAY_THRESHOLD,
     BatchPerformanceResult,
     PerformanceStatus,

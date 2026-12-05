@@ -8,6 +8,8 @@ Evaluates a fixed Champion Model against sequential chronological batch slices:
 - Generates compact, JSON-serializable evaluation summaries without storing large arrays.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 import numpy as np
@@ -50,11 +52,15 @@ class BatchPredictionResult:
     profile: dict[str, Any]
     predictions_summary: dict[str, Any]
     labels_available: bool = True
+    model_version: Optional[str] = None
+    model_sha256: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to clean, JSON-serializable dictionary."""
         return {
             "batch_id": self.batch_id,
+            "model_version": self.model_version,
+            "model_sha256": self.model_sha256,
             "start_date": self.start_date,
             "end_date": self.end_date,
             "row_count": self.row_count,

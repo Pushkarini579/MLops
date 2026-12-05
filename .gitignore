@@ -27,3 +27,13 @@ Thumbs.db
 *.lnk
 .vscode/
 .idea/
+
+# Immutable runtime artifacts and registry locks
+models_store/artifacts/
+models_store/candidates/
+models_store/*.lock
+
+# Durable retraining execution journal (runtime state)
+models_store/*.governance.json
+models_store/*.governance.json*.lock
+models_store/.*.tmp
