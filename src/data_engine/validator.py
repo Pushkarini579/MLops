@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.data_engine.contracts import is_finite_number, is_binary_label, parse_calendar_dates, binary_label_series
+from src.data_engine.contracts import is_finite_number, is_binary_label, parse_calendar_dates, binary_label_series, MAX_CSV_BYTES, MAX_DATA_ROWS
 
 
 class SchemaValidationError(ValueError):
@@ -70,15 +70,21 @@ BUSINESS_KEY_COLUMNS: list[str] = ["dt", "store_id", "product_id"]
 def read_dataset_csv(source) -> pd.DataFrame:
     """Read a CSV without allowing pandas to silently rename duplicate headers."""
     if hasattr(source, "read"):
-        payload = source.read()
+        payload = source.read(MAX_CSV_BYTES + 1)
     else:
-        payload = Path(source).read_bytes()
+        with Path(source).open("rb") as stream:
+            payload = stream.read(MAX_CSV_BYTES + 1)
+    if len(payload) > MAX_CSV_BYTES or (isinstance(payload, str) and len(payload.encode("utf-8")) > MAX_CSV_BYTES):
+        raise DataQualityError(f"CSV byte limit exceeded ({MAX_CSV_BYTES}).")
     text = payload.decode("utf-8-sig") if isinstance(payload, bytes) else payload
     text = text.removeprefix("\ufeff")
     header = next((row for row in csv.reader(io.StringIO(text)) if row), [])
     if len(header) != len(set(header)):
         raise SchemaValidationError("Duplicate column names in CSV header are not permitted.")
-    return pd.read_csv(io.StringIO(text))
+    df = pd.read_csv(io.StringIO(text), nrows=MAX_DATA_ROWS + 1)
+    if len(df) > MAX_DATA_ROWS:
+        raise DataQualityError(f"Dataset row limit exceeded ({MAX_DATA_ROWS}).")
+    return df
 
 
 def validate_schema(

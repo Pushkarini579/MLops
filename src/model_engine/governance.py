@@ -5,6 +5,7 @@ atomic on a shared local filesystem. This is not a distributed task queue.
 """
 
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -45,8 +46,10 @@ class ExecutionJournal:
                 run = uuid4().hex
                 data = {"schema_version": 1, "active_run": run,
                         "runs": {run: {"dataset_sha256": None}}, "executions": {}}
+            original = deepcopy(data) if self.path.exists() else None
             yield data
-            _atomic_write_json(self.path, data)
+            if data != original:
+                _atomic_write_json(self.path, data)
 
     def current_run(self, dataset_sha256=None):
         with self._transaction() as data:

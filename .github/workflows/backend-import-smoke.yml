@@ -40,3 +40,5 @@ jobs:
           tests/test_temporal.py
           tests/test_evaluator.py
           tests/test_data_contract_regressions.py
+          tests/test_runtime_safety.py
+          tests/test_profiler.py
