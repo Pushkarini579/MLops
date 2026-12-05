@@ -7,8 +7,9 @@ Provides temporal ordering verification and future lookahead leakage checks:
 - Guarantees immutability (pure verification without sorting or mutating inputs).
 """
 
-import re
 import pandas as pd
+
+from src.data_engine.contracts import parse_calendar_dates
 
 
 class TemporalValidationError(ValueError):
@@ -24,9 +25,6 @@ class TemporalOrderError(TemporalValidationError):
 class TemporalLeakageError(TemporalValidationError):
     """Raised when reference and batch partitions overlap or violate chronological order."""
     pass
-
-
-DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def verify_chronological_order(df: pd.DataFrame, date_col: str = "dt") -> None:
@@ -52,6 +50,9 @@ def verify_chronological_order(df: pd.DataFrame, date_col: str = "dt") -> None:
             f"Date column '{date_col}' not found in DataFrame columns: {list(df.columns)}."
         )
 
+    if not df.columns.is_unique:
+        raise TemporalValidationError("Duplicate column names are not permitted.")
+
     date_series = df[date_col]
 
     if date_series.isna().any():
@@ -60,29 +61,10 @@ def verify_chronological_order(df: pd.DataFrame, date_col: str = "dt") -> None:
             f"Date column '{date_col}' contains {null_count} null or missing values."
         )
 
-    # Validate date format (YYYY-MM-DD strings or timestamps)
-    sample_val = date_series.iloc[0]
-    if isinstance(sample_val, str):
-        # Check string date formats
-        malformed = date_series[~date_series.astype(str).str.match(DATE_REGEX)]
-        if not malformed.empty:
-            raise TemporalValidationError(
-                f"Date column '{date_col}' contains {len(malformed)} malformed date strings. "
-                f"Expected YYYY-MM-DD, found examples: {list(malformed.head(3))}."
-            )
-        try:
-            parsed_dates = pd.to_datetime(date_series, format="%Y-%m-%d", errors="raise")
-        except Exception as e:
-            raise TemporalValidationError(
-                f"Failed to parse dates in column '{date_col}' into calendar dates: {e}."
-            ) from e
-    else:
-        try:
-            parsed_dates = pd.to_datetime(date_series, errors="raise")
-        except Exception as e:
-            raise TemporalValidationError(
-                f"Column '{date_col}' values cannot be parsed as datetime: {e}."
-            ) from e
+    try:
+        parsed_dates = parse_calendar_dates(date_series)
+    except ValueError as exc:
+        raise TemporalValidationError(f"Invalid dates in column '{date_col}': {exc}") from exc
 
     # Assert monotonic non-decreasing order (do not mutate or sort)
     if not parsed_dates.is_monotonic_increasing:
@@ -135,6 +117,9 @@ def check_temporal_leakage(
             f"Date column '{date_col}' not found in batch DataFrame."
         )
 
+    if not reference_df.columns.is_unique or not batch_df.columns.is_unique:
+        raise TemporalValidationError("Duplicate column names are not permitted.")
+
     if reference_df[date_col].isna().any():
         raise TemporalValidationError(f"Reference DataFrame contains null values in '{date_col}'.")
 
@@ -142,8 +127,8 @@ def check_temporal_leakage(
         raise TemporalValidationError(f"Batch DataFrame contains null values in '{date_col}'.")
 
     try:
-        ref_dates = pd.to_datetime(reference_df[date_col])
-        batch_dates = pd.to_datetime(batch_df[date_col])
+        ref_dates = parse_calendar_dates(reference_df[date_col])
+        batch_dates = parse_calendar_dates(batch_df[date_col])
     except Exception as e:
         raise TemporalValidationError(f"Failed to parse dates for leakage check: {e}") from e
 

@@ -27,6 +27,8 @@ from src.data_engine.validator import (
     DEFAULT_TARGET_COLUMN,
 )
 
+from src.data_engine.contracts import binary_label_series, parse_calendar_dates
+
 DEFAULT_MIN_LABELED_SAMPLES: int = 500
 
 
@@ -71,12 +73,12 @@ class BatchSlice:
         metadata: BatchMetadata describing the temporal bounds and row count.
         df: Unmodified DataFrame partition containing all original columns.
         X: Feature matrix containing only model features (excluding 'dt' and target).
-        y: Target series containing true ground truth labels.
+        y: Target series (possibly partial), or None when the target column is absent.
     """
     metadata: BatchMetadata
     df: pd.DataFrame
     X: pd.DataFrame
-    y: pd.Series
+    y: Optional[pd.Series]
 
 
 def generate_chronological_batches(
@@ -126,8 +128,15 @@ def generate_chronological_batches(
     if date_col not in df.columns:
         raise BatchGenerationError(f"Date column '{date_col}' not found in DataFrame columns.")
 
-    if target_col not in df.columns:
-        raise BatchGenerationError(f"Target column '{target_col}' not found in DataFrame columns.")
+    if not df.columns.is_unique:
+        raise BatchGenerationError("Duplicate column names are not permitted.")
+    if date_col in feature_cols or target_col in feature_cols:
+        raise BatchGenerationError("Feature columns must exclude date and target columns.")
+    try:
+        parsed_dates = parse_calendar_dates(df[date_col])
+        binary_label_series(df[target_col] if target_col in df.columns else None)
+    except ValueError as exc:
+        raise BatchGenerationError(str(exc)) from exc
 
     missing_features = [col for col in feature_cols if col not in df.columns]
     if missing_features:
@@ -140,7 +149,7 @@ def generate_chronological_batches(
             raise BatchGenerationError(f"Temporal order verification failed: {e}") from e
 
     # Extract distinct calendar dates preserving chronological order
-    unique_dates = list(pd.Series(df[date_col].dropna().unique()).sort_values())
+    unique_dates = list(pd.Series(parsed_dates.unique()).sort_values())
     total_dates = len(unique_dates)
 
     if total_dates < ref_days + batch_days:
@@ -152,7 +161,7 @@ def generate_chronological_batches(
     # 1. Reference window dates (Days 1 to ref_days)
     ref_dates_list = unique_dates[:ref_days]
     ref_dates_set = set(ref_dates_list)
-    reference_df = df[df[date_col].isin(ref_dates_set)].copy()
+    reference_df = df[parsed_dates.isin(ref_dates_set)].copy()
 
     # 2. Evaluation batch dates (Subsequent chunks of batch_days)
     eval_dates_list = unique_dates[ref_days:]
@@ -162,7 +171,7 @@ def generate_chronological_batches(
     for i in range(0, len(eval_dates_list), batch_days):
         batch_date_chunk = eval_dates_list[i : i + batch_days]
         batch_dates_set = set(batch_date_chunk)
-        batch_df = df[df[date_col].isin(batch_dates_set)].copy()
+        batch_df = df[parsed_dates.isin(batch_dates_set)].copy()
 
         # Enforce temporal leakage protection
         if batches:
@@ -172,15 +181,15 @@ def generate_chronological_batches(
 
         metadata = BatchMetadata(
             batch_id=batch_idx,
-            start_date=str(batch_date_chunk[0]),
-            end_date=str(batch_date_chunk[-1]),
+            start_date=batch_date_chunk[0].strftime("%Y-%m-%d"),
+            end_date=batch_date_chunk[-1].strftime("%Y-%m-%d"),
             row_count=len(batch_df),
             unique_dates=len(batch_date_chunk),
         )
 
         # Feature matrix X excludes dt and target
         X = batch_df[list(feature_cols)].copy()
-        y = batch_df[target_col].copy()
+        y = batch_df[target_col].copy() if target_col in batch_df.columns else None
 
         batches.append(
             BatchSlice(
@@ -210,14 +219,13 @@ def count_labeled_samples(y: Optional[pd.Series]) -> int:
         y: Target pandas Series (or sequence/None) containing ground-truth labels.
 
     Returns:
-        Non-negative integer count of non-null observed labels (0 when y is None or empty).
+        Count of valid observed binary labels (0 when y is None or empty).
+        Malformed observed values raise BatchGenerationError; they are never counted.
     """
-    if y is None:
-        return 0
-    if isinstance(y, pd.Series):
-        return int(y.notna().sum())
-    series = pd.Series(list(y))
-    return int(series.notna().sum())
+    try:
+        return int(binary_label_series(y).notna().sum())
+    except ValueError as exc:
+        raise BatchGenerationError(str(exc)) from exc
 
 
 def compute_cumulative_labeled_samples(

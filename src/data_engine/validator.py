@@ -6,7 +6,7 @@ Enforces data contract for the FreshRetailNet-50K model-ready tabular dataset:
 - Target integrity (binary values in {0, 1})
 - Null / missing value audit (zero tolerance)
 - Domain range validation (discount in (0, 1], binary flags in {0, 1}, non-negative IDs)
-- Date format verification (YYYY-MM-DD)
+- Real calendar date verification (strict YYYY-MM-DD strings)
 - Business key uniqueness on (dt, store_id, product_id)
 
 Design Principles:
@@ -16,9 +16,13 @@ Design Principles:
 """
 
 from collections.abc import Sequence
-import re
+import csv
+import io
+from pathlib import Path
 import numpy as np
 import pandas as pd
+
+from src.data_engine.contracts import is_finite_number, is_binary_label, parse_calendar_dates, binary_label_series
 
 
 class SchemaValidationError(ValueError):
@@ -63,13 +67,25 @@ DEFAULT_FEATURE_COLUMNS: list[str] = [
 
 BUSINESS_KEY_COLUMNS: list[str] = ["dt", "store_id", "product_id"]
 
-DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+def read_dataset_csv(source) -> pd.DataFrame:
+    """Read a CSV without allowing pandas to silently rename duplicate headers."""
+    if hasattr(source, "read"):
+        payload = source.read()
+    else:
+        payload = Path(source).read_bytes()
+    text = payload.decode("utf-8-sig") if isinstance(payload, bytes) else payload
+    text = text.removeprefix("\ufeff")
+    header = next((row for row in csv.reader(io.StringIO(text)) if row), [])
+    if len(header) != len(set(header)):
+        raise SchemaValidationError("Duplicate column names in CSV header are not permitted.")
+    return pd.read_csv(io.StringIO(text))
 
 
 def validate_schema(
     df: pd.DataFrame,
     required_columns: Sequence[str] = REQUIRED_COLUMNS,
     target_col: str = "is_stockout",
+    require_target: bool = True,
 ) -> None:
     """Validate input format, non-emptiness, and required column presence.
 
@@ -80,12 +96,15 @@ def validate_schema(
             f"Input must be a pandas DataFrame, got {type(df).__name__}."
         )
 
+    if not df.columns.is_unique:
+        raise SchemaValidationError("Duplicate column names are not permitted.")
+
     if df.empty:
         raise SchemaValidationError(
             "DataFrame is empty (0 rows). At least 1 row is required."
         )
 
-    if target_col not in df.columns:
+    if require_target and target_col not in df.columns:
         raise SchemaValidationError(
             f"Target column '{target_col}' not found in DataFrame columns."
         )
@@ -129,17 +148,10 @@ def validate_target(
             f"Target column '{target_col}' contains boolean values. Only {{0, 1}} integers are permitted."
         )
 
-    # Check unique values: must be a subset of {0, 1}
-    unique_vals = set(target_series.dropna().unique())
-    valid_binary = {0, 1}
-    invalid_vals = {
-        v for v in unique_vals
-        if v not in valid_binary or isinstance(v, (bool, np.bool_))
-    }
-    if invalid_vals:
+    if not target_series.map(is_binary_label).all():
         raise DataQualityError(
-            f"Target column '{target_col}' contains non-binary values: {sorted(list(invalid_vals))}. "
-            f"Only {{0, 1}} integers are permitted."
+            f"Target column '{target_col}' contains non-binary values. "
+            "Only {0, 1} integers are permitted."
         )
 
 
@@ -170,7 +182,7 @@ def validate_ranges(
       first_category_id, second_category_id, third_category_id >= 0
     - discount: (0.0, 1.0]
     - binary flags: holiday_flag, activity_flag in {0, 1}
-    - dt: string matching YYYY-MM-DD
+    - dt: real calendar date in strict YYYY-MM-DD string format
 
     Raises DataQualityError on failure.
     """
@@ -181,6 +193,10 @@ def validate_ranges(
     ]
     for col in id_cols:
         if col in df.columns:
+            if not df[col].map(is_finite_number).all():
+                raise DataQualityError(f"Column '{col}' must contain finite numeric non-negative integer IDs; booleans and strings are invalid.")
+            if not df[col].map(lambda value: value == int(value)).all():
+                raise DataQualityError(f"Column '{col}' must contain non-negative integer IDs, not fractional values.")
             negative_mask = df[col] < 0
             if negative_mask.any():
                 neg_count = int(negative_mask.sum())
@@ -192,6 +208,8 @@ def validate_ranges(
 
     # 2. discount in (0.0, 1.0]
     if "discount" in df.columns:
+        if not df["discount"].map(is_finite_number).all():
+            raise DataQualityError("Column 'discount' must contain finite numeric values, not booleans or strings.")
         invalid_discount = (df["discount"] <= 0.0) | (df["discount"] > 1.0)
         if invalid_discount.any():
             count = int(invalid_discount.sum())
@@ -205,28 +223,22 @@ def validate_ranges(
     # 3. Binary flags in {0, 1}
     for flag_col in ["holiday_flag", "activity_flag"]:
         if flag_col in df.columns:
-            unique_flags = set(df[flag_col].dropna().unique())
-            invalid_flags = {
-                v for v in unique_flags
-                if v not in {0, 1} or isinstance(v, bool)
-            }
-            if invalid_flags:
+            if not df[flag_col].map(is_binary_label).all():
                 raise DataQualityError(
-                    f"Column '{flag_col}' contains invalid flag values: {sorted(list(invalid_flags))}. "
-                    f"Expected binary values in {{0, 1}}."
+                    f"Column '{flag_col}' contains invalid flag values. Expected binary values in {{0, 1}}."
                 )
 
-    # 4. Date format YYYY-MM-DD
     if "dt" in df.columns:
-        dt_series = df["dt"].astype(str)
-        invalid_dates = ~dt_series.str.match(DATE_REGEX)
-        if invalid_dates.any():
-            count = int(invalid_dates.sum())
-            sample_invalid = dt_series[invalid_dates].head(3).tolist()
-            raise DataQualityError(
-                f"Column 'dt' contains {count} invalid date strings (e.g. {sample_invalid}). "
-                f"Expected ISO format 'YYYY-MM-DD'."
-            )
+        try:
+            parse_calendar_dates(df["dt"], allow_datetime=False)
+        except ValueError as exc:
+            invalid_count = 0
+            for value in df["dt"]:
+                try:
+                    parse_calendar_dates(pd.Series([value]), allow_datetime=False)
+                except ValueError:
+                    invalid_count += 1
+            raise DataQualityError(f"Column 'dt' contains {invalid_count} invalid date strings: {exc}") from exc
 
 
 def validate_duplicate_keys(
@@ -256,14 +268,25 @@ def validate_dataset(
     required_columns: Sequence[str] = REQUIRED_COLUMNS,
     target_col: str = "is_stockout",
     key_cols: Sequence[str] = BUSINESS_KEY_COLUMNS,
+    allow_missing_labels: bool = False,
 ) -> None:
     """Orchestrate full data contract validation on the input DataFrame.
 
+    Training is strict by default. Monitoring may opt into absent/partial labels;
+    observed labels must still be binary. Features always remain mandatory.
     Pure inspection: does not mutate df, drop rows, or coerce values.
     Raises SchemaValidationError or DataQualityError on contract violation.
     """
-    validate_schema(df, required_columns=required_columns, target_col=target_col)
-    validate_target(df, target_col=target_col)
-    validate_nulls(df, columns=required_columns)
+    columns = [col for col in required_columns if not (allow_missing_labels and col == target_col)]
+    validate_schema(df, required_columns=columns, target_col=target_col, require_target=not allow_missing_labels)
+    if allow_missing_labels:
+        if target_col in df.columns:
+            try:
+                binary_label_series(df[target_col])
+            except ValueError as exc:
+                raise DataQualityError(str(exc)) from exc
+    else:
+        validate_target(df, target_col=target_col)
+    validate_nulls(df, columns=columns)
     validate_ranges(df)
     validate_duplicate_keys(df, key_cols=key_cols)

@@ -28,6 +28,7 @@ from src.data_engine.validator import (
     DataQualityError,
     SchemaValidationError,
     validate_dataset,
+    read_dataset_csv,
 )
 from src.data_engine.batch_generator import (
     DEFAULT_MIN_LABELED_SAMPLES,
@@ -147,7 +148,12 @@ def get_execution_journal() -> ExecutionJournal:
 
 def _sample_snapshot():
     payload = SAMPLE_PATH.read_bytes()
-    return pd.read_csv(io.BytesIO(payload)), hashlib.sha256(payload).hexdigest()
+    try:
+        df = read_dataset_csv(io.BytesIO(payload))
+        validate_dataset(df, allow_missing_labels=True)
+        return df, hashlib.sha256(payload).hexdigest()
+    except (SchemaValidationError, DataQualityError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Data contract validation failed: {exc}") from exc
 
 
 SAMPLE_PATH = Path("data/raw/sample_freshretail_50k.csv")
@@ -439,6 +445,7 @@ def resolve_performance_with_decay_threshold(
             baseline_f1=perf.baseline_f1,
             decay_threshold=decay_threshold,
             message=perf.message,
+            labeled_count=perf.labeled_count, total_count=perf.total_count, label_coverage=perf.label_coverage,
         )
 
     delta_f1 = perf.delta_f1
@@ -460,6 +467,7 @@ def resolve_performance_with_decay_threshold(
         baseline_f1=perf.baseline_f1,
         decay_threshold=decay_threshold,
         message=msg,
+        labeled_count=perf.labeled_count, total_count=perf.total_count, label_coverage=perf.label_coverage,
     )
 
 # Cached fitted FeatureDriftDetector instance locked on chronological reference window
@@ -476,7 +484,8 @@ def get_fitted_drift_detector() -> FeatureDriftDetector:
                 detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
             )
         try:
-            df = pd.read_csv(SAMPLE_PATH)
+            df = read_dataset_csv(SAMPLE_PATH)
+            validate_dataset(df, allow_missing_labels=True)
             ref_df, _ = generate_chronological_batches(df)
             detector = FeatureDriftDetector(num_bins=10, epsilon=1e-4)
             detector.fit(ref_df)
@@ -546,7 +555,7 @@ def get_sample_dataset_summary() -> dict[str, Any]:
         )
 
     try:
-        df = pd.read_csv(SAMPLE_PATH)
+        df = read_dataset_csv(SAMPLE_PATH)
         validate_dataset(df)
 
         class_balance = {str(k): int(v) for k, v in df[DEFAULT_TARGET_COLUMN].value_counts().items()}
@@ -596,7 +605,7 @@ async def validate_uploaded_dataset(file: UploadFile = File(...)) -> dict[str, A
 
     try:
         content = await file.read()
-        df = pd.read_csv(io.BytesIO(content))
+        df = read_dataset_csv(io.BytesIO(content))
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -652,7 +661,8 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="A champion is already registered; use candidate evaluation and promotion.")
 
     try:
-        source_df = pd.read_csv(SAMPLE_PATH)
+        source_df = read_dataset_csv(SAMPLE_PATH)
+        validate_dataset(source_df, allow_missing_labels=True)
         # Keep baseline validation wholly before the monitoring stream.
         df, _ = generate_chronological_batches(source_df)
         model_output_path = get_configured_model_path()
@@ -676,7 +686,7 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Data contract validation failed: {e}",
         )
-    except DataSplitError as e:
+    except (DataSplitError, BatchGenerationError) as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Chronological splitting failed: {e}",
@@ -708,7 +718,7 @@ def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, An
 
     try:
         content = file.file.read()
-        df = pd.read_csv(io.BytesIO(content))
+        df = read_dataset_csv(io.BytesIO(content))
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -737,7 +747,7 @@ def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, An
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Validation failed: {e}",
         )
-    except DataSplitError as e:
+    except (DataSplitError, BatchGenerationError) as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Splitting failed: {e}",
@@ -767,13 +777,14 @@ def get_batches_summary() -> dict[str, Any]:
         )
 
     try:
-        df = pd.read_csv(SAMPLE_PATH)
+        df = read_dataset_csv(SAMPLE_PATH)
+        validate_dataset(df, allow_missing_labels=True)
         ref_df, batches = generate_chronological_batches(df)
 
         ref_date_series = ref_df[DEFAULT_DATE_COLUMN]
         ref_stockout_rate = (
             float(ref_df[DEFAULT_TARGET_COLUMN].mean())
-            if DEFAULT_TARGET_COLUMN in ref_df.columns
+            if DEFAULT_TARGET_COLUMN in ref_df.columns and ref_df[DEFAULT_TARGET_COLUMN].notna().all()
             else None
         )
 
@@ -849,7 +860,7 @@ def get_batches_summary() -> dict[str, Any]:
             "latest_candidate_evaluation": latest_arena,
             "registry": get_initialized_registry().get_snapshot(),
         }
-    except (TemporalValidationError, BatchGenerationError) as e:
+    except (SchemaValidationError, DataQualityError, TemporalValidationError, BatchGenerationError) as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Batch generation failed: {e}",
@@ -1325,6 +1336,7 @@ def evaluate_candidate_arena(
                     raise HTTPException(status_code=400, detail="Candidate training blocked: a current APPROVE_RETRAINING policy is required.")
                 if PROCESSED_BATCHES[target].model_version != active.version_id:
                     raise HTTPException(status_code=409, detail="Policy was evaluated against another champion; evaluate a later batch first.")
+                validate_dataset(accumulated)  # Never fit on absent or incomplete labels.
                 context["policy_trigger"] = policy.to_dict()
                 template = get_configured_candidate_path()
                 output = template.parent / "candidates" / uuid4().hex / template.name
@@ -1379,7 +1391,7 @@ def evaluate_candidate_arena(
         raise
     except GovernanceConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except (QualityGateError, CandidateTrainingError, DataSplitError, ModelTrainingError) as exc:
+    except (SchemaValidationError, DataQualityError, BatchGenerationError, QualityGateError, CandidateTrainingError, DataSplitError, ModelTrainingError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Candidate execution failed: {exc}") from exc
@@ -1624,6 +1636,8 @@ def execute_demonstration_scenario(
             scaling_model=CALIBRATED_SCALING_MODEL,
             evaluate_candidate=evaluate_candidate,
         )
+    except HTTPException:
+        raise
     except ScenarioManagerError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

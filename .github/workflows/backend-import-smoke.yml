@@ -35,4 +35,8 @@ jobs:
           tests/test_performance.py
           tests/test_registry.py
           tests/test_quality_gate.py
-          tests/test_batch_generator.py::test_fresh_process_import_isolation
+          tests/test_batch_generator.py
+          tests/test_validator.py
+          tests/test_temporal.py
+          tests/test_evaluator.py
+          tests/test_data_contract_regressions.py
