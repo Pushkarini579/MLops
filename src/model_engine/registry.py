@@ -15,7 +15,7 @@ Provides safe, atomic model lifecycle governance:
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from functools import wraps
 import json
@@ -31,6 +31,7 @@ from filelock import FileLock
 from src.model_engine.artifacts import (
     ArtifactIntegrityError, persist_snapshot, read_model_artifact,
 )
+from src.model_engine.metadata import model_evaluation_metadata, valid_metric
 from src.model_engine.quality_gate import QualityGateResult
 from src.model_engine.trainer import (
     DEFAULT_MODEL_PATH,
@@ -95,6 +96,26 @@ class ModelVersionRecord:
     metrics: dict[str, Optional[float]]
     parent_version: Optional[str] = None
     notes: str = ""
+    evaluation_metadata: Optional[dict[str, Any]] = None
+
+    @property
+    def baseline_f1(self) -> Optional[float]:
+        """Legacy unprovenanced numbers are not an operational baseline."""
+        value = self.metrics.get("f1")
+        return float(value) if self.evaluation_metadata and valid_metric(value) else None
+
+    def baseline_f1_before(self, batch_start: str) -> Optional[float]:
+        """Never let validation labels from the forecast window define its baseline."""
+        if self.evaluation_metadata and self.evaluation_metadata.get("source") == "caller_supplied":
+            # Explicit externally supplied benchmarks are not inferred holdout evidence.
+            return self.baseline_f1
+        dates = (self.evaluation_metadata or {}).get("validation_dates")
+        try:
+            if not dates or date.fromisoformat(str(dates[1])) >= date.fromisoformat(str(batch_start)):
+                return None
+        except (ValueError, TypeError, IndexError):
+            return None
+        return self.baseline_f1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +127,7 @@ class ModelVersionRecord:
             "metrics": dict(self.metrics),
             "parent_version": self.parent_version,
             "notes": self.notes,
+            "evaluation_metadata": self.evaluation_metadata,
         }
 
     @classmethod
@@ -119,6 +141,7 @@ class ModelVersionRecord:
             metrics=dict(data.get("metrics", {})),
             parent_version=data.get("parent_version"),
             notes=str(data.get("notes", "")),
+            evaluation_metadata=data.get("evaluation_metadata"),
         )
 
 
@@ -222,16 +245,20 @@ class ModelRegistry:
             )
 
         try:
-            _, sha, payload = read_model_artifact(artifact)
+            baseline_model, sha, payload = read_model_artifact(artifact)
             artifact, _ = persist_snapshot(payload, self.registry_path.parent / "artifacts")
         except ArtifactIntegrityError as exc:
             raise RegistryError(str(exc)) from exc
         now = _utc_now_iso()
-        metrics = baseline_metrics if baseline_metrics is not None else {
-            "f1": 0.6921,
-            "precision": 0.6679,
-            "recall": 0.7182,
+        metadata = model_evaluation_metadata(baseline_model)
+        metrics = dict(metadata["metrics"]) if metadata is not None else {
+            "f1": None, "precision": None, "recall": None,
         }
+        if baseline_metrics is not None:
+            if not all(valid_metric(baseline_metrics.get(k)) for k in ("f1", "precision", "recall")):
+                raise RegistryError("Explicit baseline metrics must be finite numbers in [0, 1].")
+            metrics = dict(baseline_metrics)
+            metadata = {"source": "caller_supplied", "metrics": metrics}
         v1 = ModelVersionRecord(
             version_id="v1",
             artifact_path=str(artifact).replace("\\", "/"),
@@ -239,8 +266,9 @@ class ModelRegistry:
             created_at=now,
             status=ModelVersionStatus.ACTIVE_CHAMPION,
             metrics=metrics,
+            evaluation_metadata=metadata,
             parent_version=None,
-            notes="Initial chronological baseline champion model (Days 1-60 reference window).",
+            notes="Initial baseline champion; see evaluation metadata for measured training/validation windows.",
         )
         data["active_version"] = "v1"
         data["previous_active_version"] = None
@@ -253,6 +281,52 @@ class ModelRegistry:
         })
         self._save_raw(data)
         return v1
+
+    @_locked_mutation
+    def record_verified_evaluation(
+        self, version_id: str, expected_sha256: str, metrics: dict[str, float],
+        validation_dates: tuple[str, str], dataset_sha256: str, notes: str,
+    ) -> ModelVersionRecord:
+        """Operator-only backfill from a genuinely unseen, independently measured window.
+
+        This method does not claim to infer an old estimator's training window. The
+        operator must establish that the supplied evaluation is leakage-free.
+        """
+        if not isinstance(metrics, dict) or not all(valid_metric(metrics.get(k)) for k in ("f1", "precision", "recall")):
+            raise RegistryError("Evaluation metrics must be finite values in [0, 1].")
+        try:
+            start, end = (date.fromisoformat(value) for value in validation_dates)
+            if start > end:
+                raise ValueError("Reversed dates")
+        except (ValueError, TypeError) as exc:
+            raise RegistryError("Two ordered ISO validation dates are required.") from exc
+        if (not isinstance(notes, str) or not notes.strip()
+                or not isinstance(dataset_sha256, str) or len(dataset_sha256) != 64
+                or any(char not in "0123456789abcdef" for char in dataset_sha256)):
+            raise RegistryError("A dataset SHA-256 and evaluation provenance notes are required.")
+        data = self._load_raw()
+        entry = next((v for v in data["versions"] if v["version_id"] == version_id), None)
+        if entry is None or entry["sha256"] != expected_sha256:
+            raise RegistryError("Evaluation does not identify a registered artifact hash.")
+        try:
+            model, _, _ = read_model_artifact(entry["artifact_path"], expected_sha256)
+        except ArtifactIntegrityError as exc:
+            raise RegistryError(str(exc)) from exc
+        prior = model_evaluation_metadata(model)
+        if prior and prior.get("train_dates") and str(prior["train_dates"][1]) >= str(start):
+            raise RegistryError("Evaluation window must follow the artifact's known training window.")
+        entry["metrics"] = dict(metrics)
+        entry["evaluation_metadata"] = {
+            "source": "operator_verified", "metrics": dict(metrics),
+            "validation_dates": list(validation_dates), "dataset_sha256": dataset_sha256,
+            "artifact_sha256": expected_sha256, "notes": notes, "measured_at": _utc_now_iso(),
+        }
+        data["audit_log"].append({
+            "timestamp": _utc_now_iso(), "event": "RECORD_VERIFIED_EVALUATION",
+            "version_id": version_id, "detail": notes,
+        })
+        self._save_raw(data)
+        return ModelVersionRecord.from_dict(entry)
 
     @_locked_mutation
     def migrate_legacy_artifacts(self) -> int:
@@ -424,6 +498,15 @@ class ModelRegistry:
             },
             parent_version=prev_active_id,
             notes=notes or gate_result.reason,
+            evaluation_metadata={
+                "source": "quality_gate", "evaluation_id": gate_result.evaluation_id,
+                "validation_data_sha256": gate_result.validation_data_sha256,
+                "validation_dates": list(gate_result.validation_date_range) if gate_result.validation_date_range else None,
+                "validation_rows": gate_result.candidate_metrics.validation_rows,
+                "positive_rate": gate_result.candidate_metrics.positive_rate,
+                "metrics": gate_result.candidate_metrics.to_dict(),
+                "config": gate_result.config.to_dict(),
+            },
         )
 
         version_entry = new_record.to_dict()

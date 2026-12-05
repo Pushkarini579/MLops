@@ -123,6 +123,13 @@ function getDriftStatusConfig(status) {
  */
 function getPerformanceStatusConfig(status) {
   switch (status) {
+    case 'baseline_unavailable':
+      return {
+        label: 'Baseline unavailable — decay cannot be assessed',
+        shortLabel: 'Baseline unavailable',
+        bg: 'bg-[#F4F7FB]', text: 'text-[#7A8B9E]',
+        border: 'border-[#DFE7F1]', icon: Info, variant: 'default',
+      };
     case 'healthy':
       return {
         label: 'Healthy (Within Threshold)',
@@ -826,11 +833,11 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                 </div>
               </div>
               <div className="neu-inset rounded-xl p-3">
-                <div className="text-[#7A8B9E] text-[11px]">Baseline F1 (Days 41–60)</div>
+                <div className="text-[#7A8B9E] text-[11px]">Active Champion Baseline F1</div>
                 <div className="mt-0.5 font-bold text-[#2878E5] tabular-nums">
                   {summary.reference_window.baseline_f1 !== null && summary.reference_window.baseline_f1 !== undefined
                     ? summary.reference_window.baseline_f1.toFixed(4)
-                    : '0.6921'}
+                    : 'Unavailable'}
                 </div>
               </div>
             </div>
@@ -1479,7 +1486,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                             </div>
                             <p className="text-[11px] text-[#526581]">
                               {perf?.labels_available
-                                ? `Compared to held-out baseline F1 (${perf.baseline_f1?.toFixed(4) ?? '0.6921'}).`
+                                ? `Compared to held-out baseline F1 (${perf.baseline_f1?.toFixed(4) ?? 'Unavailable'}).`
                                 : 'Labels unobserved; performance metrics bypassed.'}
                             </p>
                           </div>
@@ -2434,7 +2441,7 @@ export default function BatchSimulation({ modelStatus, onNavigate }) {
                       <td className="py-3 pr-3 text-right tabular-nums font-semibold text-[#2878E5]">
                         {summary.reference_window.baseline_f1 !== null && summary.reference_window.baseline_f1 !== undefined
                           ? summary.reference_window.baseline_f1.toFixed(4)
-                          : '0.6921'}
+                          : 'Unavailable'}
                       </td>
                       <td className="py-3 pr-3 text-right text-[#7A8B9E]">Baseline</td>
                       <td className="py-3 pr-3 text-center">

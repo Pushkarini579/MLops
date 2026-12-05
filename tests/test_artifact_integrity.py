@@ -56,6 +56,7 @@ def _gate(registry, candidate):
         champion_path=active.artifact_path,
         candidate_path=str(candidate),
         champion_version=active.version_id,
+        validation_date_range=("2023-12-01", "2023-12-15"),
     )
 
 
@@ -191,7 +192,7 @@ def deployment(tmp_path, monkeypatch):
         for i in range(4):
             row = {name: 0 for name in DEFAULT_FEATURE_COLUMNS}
             row.update(dt=str(dt.date()), store_id=i, product_id=i,
-                       discount=0.5 + i * 0.1, is_stockout=i % 2)
+                       discount=0.5 + i * 0.1, is_stockout=(i % 2 if dt < pd.Timestamp("2024-03-01") else int(i == 0)))
             rows.append(row)
     df = pd.DataFrame(rows)
     csv = tmp_path / "sample.csv"
@@ -247,7 +248,7 @@ def test_inference_fails_closed_instead_of_falling_back_to_seed(deployment):
     assert not api.PROCESSED_BATCHES
 
 
-def test_candidate_arena_compares_current_champion_and_preserves_each_run(deployment):
+def test_candidate_arena_compares_current_champion_and_reuses_artifact_on_retry(deployment):
     client, registry, _, candidate, _ = deployment
     registry.promote_validated_candidate(_gate(registry, candidate))
     response = client.post("/api/batches/1/predict?decay_threshold=0.001")
@@ -262,11 +263,11 @@ def test_candidate_arena_compares_current_champion_and_preserves_each_run(deploy
     second = client.post("/api/candidate/evaluate?batch_id=1")
     assert second.status_code == 200, second.text
     gate2 = second.json()["arena"]["gate_result"]
-    assert gate1["candidate_path"] != gate2["candidate_path"]
+    assert gate1["candidate_path"] == gate2["candidate_path"]
     assert Path(gate1["candidate_path"]).read_bytes() == bytes1
     assert gate1["candidate_sha256"] == hashlib.sha256(bytes1).hexdigest()
     assert gate2["candidate_sha256"] == _sha(gate2["candidate_path"])
-    assert gate1["evaluation_id"] != gate2["evaluation_id"]
+    assert gate1["evaluation_id"] == gate2["evaluation_id"]
 
 
 def test_gate_benchmarks_persisted_bytes_not_unrelated_memory_models(artifacts):

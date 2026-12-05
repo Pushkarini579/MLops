@@ -173,8 +173,8 @@ def test_api_train_sample_model(isolate_model_path: Path):
     data = response.json()
     assert data["success"] is True
     res = data["result"]
-    assert res["train_row_count"] == 33_300
-    assert res["val_row_count"] == 16_650
+    assert res["train_row_count"] == 22_200
+    assert res["val_row_count"] == 11_100
     assert res["metrics"]["f1"] > 0
     assert res["profile"]["duration_seconds"] > 0
     assert isolate_model_path.is_file()
@@ -190,6 +190,20 @@ def _create_mock_fitted_model(path: Path) -> None:
     rf = RandomForestClassifier(n_estimators=5, random_state=42)
     rf.fit(X_mock, y_mock)
     joblib.dump(rf, str(path))
+
+
+def _copy_fixture_with_explicit_benchmark(path: Path) -> None:
+    """Historical policy experiments opt into a controlled benchmark explicitly.
+
+    These are test inputs, not a runtime fallback or a claim of fresh measurement.
+    """
+    from src.api.main import get_configured_registry_path
+    from src.model_engine.registry import ModelRegistry
+
+    shutil.copy(PRODUCTION_MODEL_PATH, path)
+    ModelRegistry(get_configured_registry_path()).ensure_baseline_registered(
+        path, baseline_metrics={"f1": 0.6921, "precision": 0.6679, "recall": 0.7182},
+    )
 
 
 def test_api_batches_summary():
@@ -337,8 +351,8 @@ def test_api_predict_batch_sequential_and_idempotent(isolate_model_path: Path):
     p2 = data2["performance"]
     assert p2["labels_available"] is True
     assert p2["f1"] is not None
-    assert p2["delta_f1"] is not None
-    assert p2["baseline_f1"] == 0.6921
+    assert p2["delta_f1"] is None
+    assert p2["baseline_f1"] is None
 
     # Step 4: Verify summary reflects both processed batches, drift reports, and performance results
     summary_res = client.get("/api/batches/summary")
@@ -375,7 +389,7 @@ def test_api_batches_summary_drift_and_performance_null_when_pending():
     response = client.get("/api/batches/summary")
     assert response.status_code == 200
     data = response.json()
-    assert data["reference_window"]["baseline_f1"] == 0.6921
+    assert data["reference_window"]["baseline_f1"] is None
     for b in data["batches"]:
         assert b["status"] == "pending"
         assert b["result"] is None
@@ -594,7 +608,7 @@ def test_api_predict_batch_atomic_cache_on_drift_failure(
     p_retry = data_retry["performance"]
     assert p_retry is not None
     assert p_retry["labels_available"] is True
-    assert p_retry["baseline_f1"] == 0.6921
+    assert p_retry["baseline_f1"] is None
 
     # All three in-memory caches now reflect Batch 1
     assert 1 in PROCESSED_BATCHES
@@ -678,11 +692,11 @@ def test_api_predict_batch_ks_and_performance_telemetry(isolate_model_path: Path
     assert perf["precision"] is not None
     assert perf["recall"] is not None
     assert perf["stockout_incidence"] is not None
-    assert perf["baseline_f1"] == 0.6921
-    assert perf["delta_f1"] is not None
+    assert perf["baseline_f1"] is None
+    assert perf["delta_f1"] is None
     # Verify delta_f1 sign convention: delta_f1 = baseline_f1 - f1
-    assert perf["delta_f1"] == pytest.approx(round(0.6921 - perf["f1"], 4), abs=1e-4)
-    assert perf["performance_status"] in ["healthy", "moderate_decay", "severe_decay", "degraded"]
+    assert perf["delta_f1"] is None
+    assert perf["performance_status"] == "baseline_unavailable"
 
 
 def test_api_predict_batch_atomic_cache_on_performance_failure(
@@ -821,7 +835,7 @@ def test_api_strict_json_compliance_for_performance_and_ks(isolate_model_path: P
     perf = parsed["performance"]
     assert isinstance(perf, dict)
     assert perf["labels_available"] is True
-    assert isinstance(perf["delta_f1"], (int, float))
+    assert perf["delta_f1"] is None
 
     summary_resp = client.get("/api/batches/summary")
     assert summary_resp.status_code == 200
@@ -891,7 +905,7 @@ def test_api_batch_predict_policy_silent_concept_drift_on_historical_batch_1(iso
     if not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Production model not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     res = client.post("/api/batches/1/predict")
@@ -913,7 +927,7 @@ def test_api_batch_predict_policy_custom_decay_threshold_returns_skip(isolate_mo
     if not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Production model not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # Batch 1 delta_f1 is ~0.1930. Setting decay_threshold=0.30 makes performance healthy -> SKIP/SYSTEM_HEALTHY
@@ -1027,7 +1041,7 @@ def test_api_policy_threshold_override_on_processed_batch_without_rescoring(isol
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # 1. Initial default evaluation on Batch 1
@@ -1069,7 +1083,7 @@ def test_api_policy_drift_threshold_override_on_processed_batch(isolate_model_pa
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # Batch 1 max_psi is 0.0207. Under default drift_psi=0.25, drift is False.
@@ -1236,7 +1250,7 @@ def test_api_threshold_override_telemetry_consistency_015_then_030(isolate_model
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # Step 1: Initial evaluation at default decay_threshold = 0.15
@@ -1326,7 +1340,7 @@ def test_api_cost_aware_persistence_across_historical_batches(isolate_model_path
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # Batch 1 with cost_aware=true -> single degraded batch held on transient watchlist
@@ -1395,7 +1409,7 @@ def test_api_cached_override_toggles_cost_aware_without_rescoring(isolate_model_
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # Initial stateless evaluation on Batch 1 -> APPROVE_RETRAINING
@@ -1431,7 +1445,7 @@ def test_api_cost_cap_guard_skips_when_exceeded(isolate_model_path: Path):
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     res = client.post(
@@ -1448,7 +1462,7 @@ def test_api_reset_atomically_clears_cost_ledger(isolate_model_path: Path):
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     assert client.post("/api/batches/1/predict?cost_aware=true").status_code == 200
@@ -1475,7 +1489,7 @@ def test_api_candidate_evaluate_blocked_without_policy_approval(isolate_model_pa
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # No batches processed -> 400
@@ -1517,7 +1531,7 @@ def test_api_candidate_evaluate_runs_on_approved_batch_and_preserves_champion(
 
     import hashlib
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     champ_sha_before = hashlib.sha256(isolate_model_path.read_bytes()).hexdigest()
     isolated_cand = tmp_path / "candidate_v2.joblib"
     old_cand_env = os.environ.get("SMARTRETRAIN_CANDIDATE_PATH")
@@ -1542,7 +1556,7 @@ def test_api_candidate_evaluate_runs_on_approved_batch_and_preserves_champion(
         assert gate["candidate_metrics"]["validation_rows"] == 8325
         assert gate["training_profile"]["duration_seconds"] > 0.0
         assert gate["training_cost_estimate"]["is_proxy"] is True
-        assert isolated_cand.is_file()
+        assert Path(gate["candidate_path"]).is_file()
 
         # Champion artifact on disk MUST remain bit-for-bit identical
         assert hashlib.sha256(isolate_model_path.read_bytes()).hexdigest() == champ_sha_before
@@ -1695,7 +1709,7 @@ def test_api_scenarios_catalog_and_error_handling(isolate_model_path: Path):
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     res = client.get("/api/scenarios")
@@ -1723,7 +1737,7 @@ def test_api_scenarios_run_cumulative_economic_ledger_and_reset(isolate_model_pa
     if not SAMPLE_CSV_PATH.is_file() or not PRODUCTION_MODEL_PATH.is_file():
         pytest.skip("Prerequisites not found")
 
-    shutil.copy(PRODUCTION_MODEL_PATH, isolate_model_path)
+    _copy_fixture_with_explicit_benchmark(isolate_model_path)
     client.post("/api/batches/reset")
 
     # 1. Run Stable scenario -> 0 smart retrains vs 6 naive retrains (100% saved)

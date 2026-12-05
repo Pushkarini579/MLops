@@ -22,6 +22,7 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
+from src.model_engine.metadata import dataframe_fingerprint
 from src.model_engine.artifacts import ArtifactIntegrityError, read_model_artifact
 from src.cost_engine.policy_gate import PolicyDecision
 from src.cost_engine.pricing_proxy import estimate_cost_from_profile
@@ -103,8 +104,8 @@ class QualityGateConfig:
     def to_dict(self) -> dict[str, float]:
         """Serialize quality gate configuration to JSON-safe dictionary."""
         return {
-            "min_f1_improvement": round(self.min_f1_improvement, 4),
-            "min_recall_floor": round(self.min_recall_floor, 4),
+            "min_f1_improvement": self.min_f1_improvement,
+            "min_recall_floor": self.min_recall_floor,
         }
 
 
@@ -151,6 +152,7 @@ class QualityGateResult:
     champion_sha256: Optional[str] = None
     champion_version: Optional[str] = None
     evaluation_id: str = field(default_factory=lambda: uuid4().hex)
+    validation_data_sha256: Optional[str] = None
 
     @property
     def is_promoted(self) -> bool:
@@ -182,6 +184,7 @@ class QualityGateResult:
             "config": self.config.to_dict(),
             "validation_date_range": list(self.validation_date_range) if self.validation_date_range is not None else None,
             "evaluation_id": self.evaluation_id,
+            "validation_data_sha256": self.validation_data_sha256,
             "candidate_sha256": self.candidate_sha256,
             "champion_sha256": self.champion_sha256,
             "champion_version": self.champion_version,
@@ -342,6 +345,7 @@ def evaluate_candidate_quality_gate(
 
     return QualityGateResult(
         decision=decision,
+        validation_data_sha256=dataframe_fingerprint(pd.DataFrame(X_val).assign(__evaluation_target__=y_arr)),
         reason_key=reason_key,
         reason=reason,
         champion_metrics=champion_metrics,

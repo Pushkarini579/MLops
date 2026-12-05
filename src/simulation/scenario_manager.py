@@ -307,7 +307,7 @@ class EconomicSavingsLedger:
 class ScenarioRunResult:
     """Complete immutable execution record for a single demonstration scenario."""
     definition: ScenarioDefinition
-    baseline_f1: float
+    baseline_f1: Optional[float]
     policy_config: PolicyConfig
     cost_config: CostAwarePolicyConfig
     batches: tuple[ScenarioBatchTelemetry, ...]
@@ -317,7 +317,7 @@ class ScenarioRunResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "scenario": self.definition.to_dict(),
-            "baseline_f1": round(float(self.baseline_f1), 4),
+            "baseline_f1": round(float(self.baseline_f1), 4) if self.baseline_f1 is not None else None,
             "policy_config": {
                 "decay_threshold": round(float(self.policy_config.decay_threshold), 4),
                 "stable_psi_threshold": round(float(self.policy_config.stable_psi_threshold), 4),
@@ -589,7 +589,7 @@ def run_scenario(
     scenario_id: str | ScenarioId,
     dataset_path: str | Path = DEFAULT_SAMPLE_DATASET_PATH,
     model_path: str | Path = DEFAULT_MODEL_PATH,
-    baseline_f1: float = DEFAULT_BASELINE_F1,
+    baseline_f1: Optional[float] = DEFAULT_BASELINE_F1,
     policy_config: Optional[PolicyConfig] = None,
     cost_config: Optional[CostAwarePolicyConfig] = None,
     pricing_assumption: Optional[PricingAssumption] = None,

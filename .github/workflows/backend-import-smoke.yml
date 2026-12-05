@@ -30,6 +30,9 @@ jobs:
           python -m pytest -q
           tests/test_import_startup.py
           tests/test_artifact_integrity.py
+          tests/test_retraining_governance.py
+          tests/test_trainer.py
+          tests/test_performance.py
           tests/test_registry.py
           tests/test_quality_gate.py
           tests/test_batch_generator.py::test_fresh_process_import_isolation

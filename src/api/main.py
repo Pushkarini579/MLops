@@ -9,6 +9,11 @@ Exposes REST API endpoints for:
 """
 
 import io
+import hashlib
+from functools import wraps
+import threading
+from uuid import uuid4
+import sklearn
 from dataclasses import replace
 import math
 import os
@@ -47,7 +52,6 @@ from src.monitoring.drift_detector import (
     FeatureDriftDetector,
 )
 from src.monitoring.performance import (
-    DEFAULT_BASELINE_F1,
     PROVISIONAL_DECAY_THRESHOLD,
     BatchPerformanceResult,
     PerformanceEvaluationError,
@@ -85,7 +89,10 @@ from src.model_engine.quality_gate import (
     QualityGateConfig,
     QualityGateError,
     QualityGateResult,
-    train_and_gate_candidate,
+    evaluate_candidate_quality_gate,
+    QualityGateStatus,
+    QualityGateReasonKey,
+    ModelBenchmarkMetrics,
 )
 from src.model_engine.registry import (
     DEFAULT_CRITICAL_F1_FLOOR,
@@ -112,7 +119,36 @@ from src.model_engine.trainer import (
     ModelTrainingError,
     load_trained_model,
     train_baseline_model,
+    train_candidate_model,
+    split_temporal_data,
 )
+
+from src.cost_engine.pricing_proxy import estimate_cost_from_profile
+from src.model_engine.artifacts import read_model_artifact
+from src.model_engine.governance import ExecutionJournal, GovernanceConflict, fingerprint
+from src.model_engine.metadata import dataframe_fingerprint
+
+
+_GOVERNANCE_LOCK = threading.RLock()
+
+
+def _governed(method):
+    """Coordinate process-local batch caches with successful execution checkpoints."""
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        with _GOVERNANCE_LOCK:
+            return method(*args, **kwargs)
+    return wrapped
+
+
+def get_execution_journal() -> ExecutionJournal:
+    return ExecutionJournal(get_configured_registry_path().with_suffix(".governance.json"))
+
+
+def _sample_snapshot():
+    payload = SAMPLE_PATH.read_bytes()
+    return pd.read_csv(io.BytesIO(payload)), hashlib.sha256(payload).hexdigest()
+
 
 SAMPLE_PATH = Path("data/raw/sample_freshretail_50k.csv")
 REFERENCE_ROW_COUNT_DEFAULT = 33_300
@@ -277,7 +313,18 @@ def build_cost_ledger_summary(reference_row_count: int = REFERENCE_ROW_COUNT_DEF
         hourly_rate_usd=DEFAULT_HOURLY_RATE_USD,
     )
 
+    journal = get_execution_journal()
+    run_id = journal.current_run()
+    completed = journal.successful_batches(run_id)
+    executed_seconds = sum(job["training"]["profile"]["duration_seconds"] for job in completed.values())
+    executed_proxy = sum(job["training"]["training_cost_estimate"].get("estimated_cost_usd", 0.0) or 0.0
+                         for job in completed.values())
+
     return {
+        "run_id": run_id,
+        "completed_retrains": len(completed),
+        "measured_training_seconds": executed_seconds,
+        "executed_training_proxy_cost_usd": executed_proxy,
         "processed_batches_count": len(sorted_ids),
         "cost_aware_active_batches": cost_aware_batches,
         "approved_retrains": approved_retrains,
@@ -303,6 +350,8 @@ def _recompute_batch_policy_and_cascade(
 ) -> tuple[Optional[BatchPerformanceResult], Optional[PolicyDecision]]:
     """Re-evaluate cached batch policy under updated thresholds/guards and cascade PolicyState forward."""
     sorted_ids = sorted(PROCESSED_BATCHES.keys())
+    journal = get_execution_journal()
+    completed_batches = journal.successful_batches(journal.current_run())
     updated_target_perf: Optional[BatchPerformanceResult] = None
     updated_target_decision: Optional[PolicyDecision] = None
 
@@ -353,7 +402,7 @@ def _recompute_batch_policy_and_cascade(
             prev_state,
             decision,
             batch_labeled_samples=labeled_cnt,
-            retrain_executed=False,
+            retrain_executed=b_id in completed_batches,
         )
 
         if eff_perf is not None:
@@ -474,6 +523,8 @@ def get_model_status() -> dict[str, Any]:
             "exists": True, "model_path": active.artifact_path, "status": "active",
             "message": f"Champion {active.version_id} is persisted and operational.",
             "model_version": active.version_id, "model_sha256": active.sha256,
+            "evaluation_metadata": active.evaluation_metadata,
+            "baseline_f1": active.baseline_f1,
             "file_size_kb": round(model_path.stat().st_size / 1024, 2),
             "architecture": type(model).__name__,
         }
@@ -582,6 +633,7 @@ async def validate_uploaded_dataset(file: UploadFile = File(...)) -> dict[str, A
 
 
 @app.post("/api/model/train")
+@_governed
 def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
     """Train the baseline Random Forest model using the development sample dataset."""
     if request.source != "sample":
@@ -596,8 +648,13 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
             detail=f"Development sample not found at {SAMPLE_PATH}.",
         )
 
+    if get_initialized_registry().get_active_version() is not None:
+        raise HTTPException(status_code=409, detail="A champion is already registered; use candidate evaluation and promotion.")
+
     try:
-        df = pd.read_csv(SAMPLE_PATH)
+        source_df = pd.read_csv(SAMPLE_PATH)
+        # Keep baseline validation wholly before the monitoring stream.
+        df, _ = generate_chronological_batches(source_df)
         model_output_path = get_configured_model_path()
         result = train_baseline_model(
             df=df,
@@ -610,7 +667,8 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
         )
         return {
             "success": True,
-            "message": f"Champion Model v1 trained and saved to {result.model_path}",
+            "message": f"Champion Model v1 trained and registered from {result.model_path}",
+            "registered_version": get_initialized_registry().get_active_version().to_dict(),
             "result": result.to_dict(),
         }
     except (SchemaValidationError, DataQualityError) as e:
@@ -636,7 +694,8 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
 
 
 @app.post("/api/model/train-upload")
-async def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, Any]:
+@_governed
+def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, Any]:
     """Train the baseline model using an uploaded CSV file."""
     if not file.filename.endswith(".csv"):
         raise HTTPException(
@@ -644,8 +703,11 @@ async def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[s
             detail="Only CSV files are supported.",
         )
 
+    if get_initialized_registry().get_active_version() is not None:
+        raise HTTPException(status_code=409, detail="A champion is already registered; use candidate evaluation and promotion.")
+
     try:
-        content = await file.read()
+        content = file.file.read()
         df = pd.read_csv(io.BytesIO(content))
     except Exception as e:
         raise HTTPException(
@@ -666,7 +728,8 @@ async def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[s
         )
         return {
             "success": True,
-            "message": f"Champion Model v1 trained and saved to {result.model_path}",
+            "message": f"Champion Model v1 trained and registered from {result.model_path}",
+            "registered_version": get_initialized_registry().get_active_version().to_dict(),
             "result": result.to_dict(),
         }
     except (SchemaValidationError, DataQualityError) as e:
@@ -714,13 +777,15 @@ def get_batches_summary() -> dict[str, Any]:
             else None
         )
 
+        active_record = get_initialized_registry().get_active_version()
         reference_window = {
             "row_count": len(ref_df),
             "start_date": str(ref_date_series.min()),
             "end_date": str(ref_date_series.max()),
             "unique_dates": int(ref_date_series.nunique()),
             "stockout_incidence": round(ref_stockout_rate, 4) if ref_stockout_rate is not None else None,
-            "baseline_f1": DEFAULT_BASELINE_F1,
+            "baseline_f1": active_record.baseline_f1 if active_record else None,
+            "evaluation_metadata": active_record.evaluation_metadata if active_record else None,
         }
 
         batch_list = []
@@ -803,6 +868,7 @@ def get_cost_ledger() -> dict[str, Any]:
 
 
 @app.post("/api/batches/{batch_id}/predict")
+@_governed
 def predict_batch(
     batch_id: int,
     decay_threshold: Optional[float] = None,
@@ -926,6 +992,15 @@ def predict_batch(
             detail="Champion baseline model not found. Train baseline model before processing batches.",
         )
 
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(status_code=404, detail=f"Sample dataset file not found at {SAMPLE_PATH}.")
+    try:
+        df, dataset_sha = _sample_snapshot()
+        journal = get_execution_journal()
+        run_id = journal.current_run(dataset_sha)
+    except GovernanceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     # Enforce strict chronological order
     if batch_id > 1 and (batch_id - 1) not in PROCESSED_BATCHES:
         raise HTTPException(
@@ -1009,7 +1084,6 @@ def predict_batch(
         )
 
     try:
-        df = pd.read_csv(SAMPLE_PATH)
         ref_df, batches = generate_chronological_batches(df)
     except Exception as e:
         raise HTTPException(
@@ -1058,7 +1132,7 @@ def predict_batch(
         perf_result = evaluate_batch_performance(
             y_true=getattr(target_batch, "y", None),
             y_pred=y_pred,
-            baseline_f1=DEFAULT_BASELINE_F1,
+            baseline_f1=active.baseline_f1_before(target_batch.metadata.start_date),
             decay_threshold=effective_decay,
         )
     except Exception as e:
@@ -1104,7 +1178,7 @@ def predict_batch(
             prev_state,
             policy_decision,
             batch_labeled_samples=batch_labeled,
-            retrain_executed=False,
+            retrain_executed=batch_id in journal.successful_batches(run_id),
         )
     except PolicyGateError as e:
         raise HTTPException(
@@ -1152,6 +1226,8 @@ def get_candidate_status() -> dict[str, Any]:
         if PROCESSED_CANDIDATE_ARENA
         else None
     )
+    if latest is not None:
+        candidate_path = Path(latest["candidate_training"]["model_path"])
     return {
         "has_evaluation": latest is not None,
         "candidate_artifact_exists": candidate_path.is_file(),
@@ -1161,137 +1237,152 @@ def get_candidate_status() -> dict[str, Any]:
     }
 
 
+def _restore_gate(data):
+    return QualityGateResult(
+        decision=QualityGateStatus(data["decision"]), reason_key=QualityGateReasonKey(data["reason_key"]),
+        reason=data["reason"], champion_metrics=ModelBenchmarkMetrics(**data["champion_metrics"]),
+        candidate_metrics=ModelBenchmarkMetrics(**data["candidate_metrics"]),
+        **data["deltas"], **data["checks"], champion_preserved=data["champion_preserved"],
+        config=QualityGateConfig(**data["config"]),
+        validation_date_range=data["validation_date_range"], candidate_path=data["candidate_path"],
+        validation_data_sha256=data.get("validation_data_sha256"),
+        champion_path=data["champion_path"], training_profile=data["training_profile"],
+        training_cost_estimate=data["training_cost_estimate"], candidate_sha256=data["candidate_sha256"],
+        champion_sha256=data["champion_sha256"], champion_version=data["champion_version"],
+        evaluation_id=data["evaluation_id"],
+    )
+
+
+def _refresh_execution_state(batch_id):
+    if batch_id in PROCESSED_POLICY_CONFIG:
+        cfg = PROCESSED_POLICY_CONFIG[batch_id]
+        _recompute_batch_policy_and_cascade(batch_id, cfg, PROCESSED_COST_CONFIG.get(batch_id), cfg.decay_threshold)
+
+
+@app.get("/api/candidate/executions")
+def get_candidate_executions() -> dict[str, Any]:
+    journal = get_execution_journal()
+    run = journal.current_run()
+    return {"run_id": run, "executions": journal.list_executions(run)}
+
+
 @app.post("/api/candidate/evaluate")
+@_governed
 def evaluate_candidate_arena(
     batch_id: Optional[int] = None,
     min_f1_improvement: float = DEFAULT_MIN_F1_IMPROVEMENT,
     min_recall_floor: float = DEFAULT_MIN_RECALL_FLOOR,
+    retry_failed: bool = False,
 ) -> dict[str, Any]:
-    """Train isolated Candidate v2 on accumulated data and run dual-validation Quality Gate.
+    """Train once per run/batch/data/champion/config, then evaluate the saved candidate.
 
-    Strictly gated on policy approval (APPROVE_RETRAINING). Evaluates Champion v1 vs.
-    Candidate v2 on the identical held-out 15-day chronological validation split, captures
-    actual training runtime/RAM + AWS c5.xlarge proxy cost, and NEVER overwrites Champion v1.
+    Successful fitting starts cooldown even if the quality gate rejects or errors.
+    Gate-only threshold changes benchmark the saved artifact without fitting again.
     """
-    # Validate quality gate thresholds before execution
-    if not math.isfinite(min_f1_improvement) or min_f1_improvement < 0.0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"min_f1_improvement must be a non-negative finite number, got {min_f1_improvement}.",
-        )
-    if not math.isfinite(min_recall_floor) or min_recall_floor < 0.0 or min_recall_floor > 1.0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"min_recall_floor must be a finite number in [0.0, 1.0], got {min_recall_floor}.",
-        )
-
-    if not PROCESSED_POLICY:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No batches have been evaluated yet. Process a batch and obtain APPROVE_RETRAINING before candidate training.",
-        )
-
-    target_batch_id = batch_id if batch_id is not None else max(PROCESSED_POLICY.keys())
-    if target_batch_id not in PROCESSED_POLICY:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Batch {target_batch_id} has not been evaluated yet.",
-        )
-
-    policy_decision = PROCESSED_POLICY[target_batch_id]
-    if not policy_decision.is_retraining_approved:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Candidate training blocked: Batch {target_batch_id} policy action is "
-                f"{policy_decision.action.value} ({policy_decision.rule_key.value}). "
-                f"Candidate training executes only when policy approves retraining (APPROVE_RETRAINING)."
-            ),
-        )
-
-    registry = get_initialized_registry()
-    if registry.get_active_version() is None:
-        raise HTTPException(status_code=404, detail="Champion baseline model not found.")
-
-    if not SAMPLE_PATH.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
-        )
-
     try:
-        champion_model, champion_record, _ = registry.load_active_model()
-        champion_path = Path(champion_record.artifact_path)
-        df = pd.read_csv(SAMPLE_PATH)
-        ref_df, batches = generate_chronological_batches(df)
-
-        accumulated_parts = [ref_df] + [
-            b.df for b in batches if b.metadata.batch_id <= target_batch_id
-        ]
-        accumulated_df = pd.concat(accumulated_parts, ignore_index=True)
-
-        # Hold out the latest 15 calendar days as the identical unseen validation split
-        total_dates = int(accumulated_df[DEFAULT_DATE_COLUMN].nunique())
-        held_out_days = min(15, max(1, total_dates // 5))
-        val_ratio = held_out_days / float(total_dates)
-
-        gate_config = QualityGateConfig(
-            min_f1_improvement=min_f1_improvement,
-            min_recall_floor=min_recall_floor,
-        )
-        candidate_path = get_configured_candidate_path()
-
-        train_result, gate_result = train_and_gate_candidate(
-            accumulated_df=accumulated_df,
-            champion_model=champion_model,
-            policy_decision=policy_decision,
-            candidate_output_path=candidate_path,
-            champion_path=champion_path,
-            champion_version=champion_record.version_id,
-            gate_config=gate_config,
-            val_ratio=val_ratio,
-            random_state=42,
-            n_estimators=100,
-            validate_input=True,
-        )
-    except (QualityGateError, CandidateTrainingError, DataSplitError, ModelTrainingError) as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Candidate quality gate failed: {e}",
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Unexpected error during candidate training and evaluation: {e}",
-        )
-
-    arena_payload: dict[str, Any] = {
-        "batch_id": target_batch_id,
-        "gate_result": gate_result.to_dict(),
-        "candidate_training": {
-            "train_row_count": train_result.train_row_count,
-            "val_row_count": train_result.val_row_count,
-            "train_dates": list(train_result.train_dates),
-            "val_dates": list(train_result.val_dates),
-            "model_path": str(train_result.model_path),
-            "profile": train_result.profile.to_dict(),
-        },
-        "policy_trigger": {
-            "action": policy_decision.action.value,
-            "rule_key": policy_decision.rule_key.value,
-        },
-    }
-    PROCESSED_CANDIDATE_ARENA[target_batch_id] = arena_payload
-    PROCESSED_GATE_OBJECTS[target_batch_id] = gate_result
-
-    return {
-        "success": True,
-        "batch_id": target_batch_id,
-        "decision": gate_result.decision.value,
-        "reason_key": gate_result.reason_key.value,
-        "message": gate_result.reason,
-        "arena": arena_payload,
-    }
+        gate_config = QualityGateConfig(min_f1_improvement=min_f1_improvement, min_recall_floor=min_recall_floor)
+    except QualityGateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not SAMPLE_PATH.is_file():
+        raise HTTPException(status_code=404, detail=f"Sample dataset file not found at {SAMPLE_PATH}.")
+    journal = get_execution_journal()
+    try:
+        df, dataset_sha = _sample_snapshot()
+        run_id = journal.current_run(dataset_sha)
+        successes = journal.successful_batches(run_id)
+        choices = set(PROCESSED_POLICY) | set(successes)
+        if not choices:
+            raise HTTPException(status_code=400, detail="No batches have been evaluated yet. Obtain APPROVE_RETRAINING first.")
+        target = batch_id if batch_id is not None else max(choices)
+        registry = get_initialized_registry()
+        if registry.get_active_version() is None:
+            raise HTTPException(status_code=404, detail="Champion baseline model not found.")
+        champion, active, _ = registry.load_active_model()
+        reference, batches = generate_chronological_batches(df)
+        parts = [b.df for b in batches if b.metadata.batch_id <= target]
+        if not any(b.metadata.batch_id == target for b in batches):
+            raise HTTPException(status_code=400, detail=f"Batch {target} does not exist.")
+        accumulated = pd.concat([reference] + parts, ignore_index=True)
+        dates = accumulated[DEFAULT_DATE_COLUMN].nunique()
+        val_ratio = min(15, max(1, dates // 5)) / float(dates)
+        training_config = {"implementation": 1, "n_estimators": 100, "random_state": 42,
+                           "val_ratio": val_ratio, "features": list(DEFAULT_FEATURE_COLUMNS),
+                           "class_weight": "balanced", "n_jobs": -1, "validate_input": True,
+                           "target": DEFAULT_TARGET_COLUMN, "date": DEFAULT_DATE_COLUMN,
+                           "pandas_version": pd.__version__,
+                           "sklearn_version": sklearn.__version__}
+        context = {"run_id": run_id, "batch_id": target, "dataset_sha256": dataset_sha,
+                   "accumulated_sha256": dataframe_fingerprint(accumulated),
+                   "champion_version": active.version_id, "champion_sha256": active.sha256,
+                   "training_config": training_config}
+        key = fingerprint(context)
+        with journal.execution_lock(key):
+            job = journal.get(key)
+            already_trained = job is not None and job["status"] == "SUCCEEDED"
+            if not already_trained:
+                policy = PROCESSED_POLICY.get(target)
+                if policy is None or not policy.is_retraining_approved:
+                    raise HTTPException(status_code=400, detail="Candidate training blocked: a current APPROVE_RETRAINING policy is required.")
+                if PROCESSED_BATCHES[target].model_version != active.version_id:
+                    raise HTTPException(status_code=409, detail="Policy was evaluated against another champion; evaluate a later batch first.")
+                context["policy_trigger"] = policy.to_dict()
+                template = get_configured_candidate_path()
+                output = template.parent / "candidates" / uuid4().hex / template.name
+                context["candidate_output_path"] = str(output)
+                journal.reserve(key, run_id, target, context, retry_failed=retry_failed)
+                try:
+                    result = train_candidate_model(
+                        accumulated, model_output_path=output, champion_path=active.artifact_path,
+                        val_ratio=val_ratio, n_estimators=100, random_state=42, n_jobs=-1,
+                    )
+                except Exception as exc:
+                    journal.fail(key, exc)
+                    raise
+                # Once fitting returns, checkpoint failures are indeterminate rather
+                # than retryable FAILED work: never silently fit again after lost I/O.
+                _, digest, _ = read_model_artifact(result.model_path)
+                training = result.to_dict()
+                training["model_sha256"] = digest
+                training["training_cost_estimate"] = estimate_cost_from_profile(result.profile).to_dict()
+                journal.succeed(key, training)
+                job = journal.get(key)
+            if journal.current_run() != run_id:
+                raise GovernanceConflict("Simulation reset during training; execution retained in its original run.")
+            _refresh_execution_state(target)
+            training = job["training"]
+            candidate, _, _ = read_model_artifact(training["model_path"], training["model_sha256"])
+            gate_key = fingerprint(gate_config.to_dict())
+            arena = job["evaluations"].get(gate_key)
+            if arena is None:
+                train_df, val_df = split_temporal_data(accumulated, val_ratio=val_ratio)
+                gate = evaluate_candidate_quality_gate(
+                    champion, candidate, val_df[list(DEFAULT_FEATURE_COLUMNS)], val_df[DEFAULT_TARGET_COLUMN],
+                    config=gate_config, candidate_path=training["model_path"], champion_path=active.artifact_path,
+                    champion_version=active.version_id,
+                    train_max_date=str(train_df[DEFAULT_DATE_COLUMN].max()),
+                    val_min_date=str(val_df[DEFAULT_DATE_COLUMN].min()),
+                    validation_date_range=(str(val_df[DEFAULT_DATE_COLUMN].min()), str(val_df[DEFAULT_DATE_COLUMN].max())),
+                    training_profile=training["profile"], training_cost_estimate=training["training_cost_estimate"],
+                )
+                arena = {"batch_id": target, "gate_result": gate.to_dict(), "candidate_training": training,
+                         "policy_trigger": job["context"]["policy_trigger"], "execution_id": key}
+                journal.save_evaluation(key, gate_key, arena)
+            else:
+                gate = _restore_gate(arena["gate_result"])
+            PROCESSED_CANDIDATE_ARENA[target] = arena
+            PROCESSED_GATE_OBJECTS[target] = gate
+            return {"success": True, "batch_id": target, "decision": gate.decision.value,
+                    "reason_key": gate.reason_key.value, "message": gate.reason,
+                    "already_trained": already_trained, "execution_id": key, "execution_status": "SUCCEEDED",
+                    "arena": arena, "cost_ledger": build_cost_ledger_summary()}
+    except HTTPException:
+        raise
+    except GovernanceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (QualityGateError, CandidateTrainingError, DataSplitError, ModelTrainingError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Candidate execution failed: {exc}") from exc
 
 
 @app.get("/api/registry/status")
@@ -1519,12 +1610,15 @@ def execute_demonstration_scenario(
 
     try:
         champion_model, champion_record, _ = registry.load_active_model()
+        scenario_df, _ = _sample_snapshot()
+        _, forecast_batches = generate_chronological_batches(scenario_df)
         run_res = run_scenario(
             scenario_id=scenario_id,
             dataset_path=SAMPLE_PATH,
             model_path=champion_record.artifact_path,
             champion_model=champion_model,
-            baseline_f1=DEFAULT_BASELINE_F1,
+            baseline_f1=champion_record.baseline_f1_before(forecast_batches[0].metadata.start_date),
+            df=scenario_df,
             policy_config=policy_cfg,
             cost_config=cost_cfg,
             scaling_model=CALIBRATED_SCALING_MODEL,
@@ -1559,8 +1653,12 @@ def execute_demonstration_scenario(
 
 
 @app.post("/api/batches/reset")
+@_governed
 def reset_batch_simulation() -> dict[str, Any]:
     """Reset the in-memory batch simulation stream, Iteration 6 ledger, Iteration 7 arena, and Iteration 9 scenario caches."""
+    global _FITTED_DRIFT_DETECTOR
+    get_execution_journal().reset_run()
+    _FITTED_DRIFT_DETECTOR = None
     PROCESSED_BATCHES.clear()
     PROCESSED_DRIFT.clear()
     PROCESSED_PERFORMANCE.clear()

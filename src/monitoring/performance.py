@@ -5,7 +5,7 @@ across sequential chronological batch slices:
 - Uses positive class label 1 explicitly.
 - Safely handles zero-division via zero_division=0.0.
 - Calculates F1 decay: delta_f1 = baseline_f1 - batch_f1 (positive = performance drop).
-- Evaluates against an explicitly configurable baseline (default: 0.6921 from held-out reference validation).
+- Evaluates against an explicit model-specific measured baseline; unknown baselines stay unavailable.
 - Supports provisional decay thresholds (default: 0.15 hypothesis for significant decay).
 - Handles missing or delayed ground-truth labels gracefully without throwing exceptions.
 - Validates binary labels strictly, rejecting malformed, continuous, or out-of-domain targets.
@@ -19,7 +19,7 @@ import pandas as pd
 from sklearn.metrics import f1_score, precision_score, recall_score
 
 
-# Default baseline F1 measured on the held-out chronological reference validation partition (Days 41–60)
+# Historical experiment benchmark retained for compatibility, not a production fallback.
 DEFAULT_BASELINE_F1: float = 0.6921
 
 # Provisional hypothesis threshold: performance drop delta_f1 >= 0.15 signals significant degradation
@@ -38,6 +38,7 @@ class PerformanceStatus(str, Enum):
     MODERATE_DECAY = "moderate_decay"
     SEVERE_DECAY = "severe_decay"
     UNLABELED = "unlabeled"
+    BASELINE_UNAVAILABLE = "baseline_unavailable"
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ class BatchPerformanceResult:
 def evaluate_batch_performance(
     y_true: Optional[Sequence[Any] | np.ndarray | pd.Series],
     y_pred: Sequence[Any] | np.ndarray | pd.Series,
-    baseline_f1: Optional[float] = DEFAULT_BASELINE_F1,
+    baseline_f1: Optional[float] = None,
     decay_threshold: float = PROVISIONAL_DECAY_THRESHOLD,
     moderate_threshold: Optional[float] = None,
     pos_label: int = 1,
@@ -96,7 +97,7 @@ def evaluate_batch_performance(
     Args:
         y_true: Ground truth binary target sequence, or None if batch is unlabeled.
         y_pred: Model predictions sequence (binary 0 or 1).
-        baseline_f1: Baseline F1 score to compare against. Defaults to DEFAULT_BASELINE_F1 (0.6921).
+        baseline_f1: Measured model-specific baseline, or None when evidence is unavailable.
         decay_threshold: Hypothesis threshold for significant decay. Defaults to 0.15.
         moderate_threshold: Optional lower threshold for intermediate moderate decay.
         pos_label: Target class considered positive. Defaults to 1 (stockout).
@@ -204,8 +205,8 @@ def evaluate_batch_performance(
                 perf_status = PerformanceStatus.HEALTHY
                 msg = f"Model performance healthy: delta_F1={delta_f1:.4f} within threshold ({decay_threshold})."
     else:
-        perf_status = PerformanceStatus.HEALTHY
-        msg = f"Batch F1={f1:.4f} (no baseline F1 provided for decay comparison)."
+        perf_status = PerformanceStatus.BASELINE_UNAVAILABLE
+        msg = f"Batch F1={f1:.4f}; baseline unavailable, so performance decay cannot be assessed."
 
     return BatchPerformanceResult(
         f1=f1,
