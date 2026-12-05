@@ -13,10 +13,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 import numpy as np
-import pandas as pd
-from sklearn.metrics import f1_score, precision_score, recall_score
+from src.monitoring.performance import evaluate_batch_performance, PerformanceEvaluationError
 
-from src.cost_engine.profiler import ProfileResult, profile_execution
+from src.cost_engine.profiler import profile_execution
 
 if TYPE_CHECKING:
     from src.data_engine.batch_generator import BatchSlice
@@ -54,6 +53,9 @@ class BatchPredictionResult:
     labels_available: bool = True
     model_version: Optional[str] = None
     model_sha256: Optional[str] = None
+    labeled_count: int = 0
+    total_count: int = 0
+    label_coverage: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to clean, JSON-serializable dictionary."""
@@ -78,6 +80,9 @@ class BatchPredictionResult:
             },
             "predictions_summary": self.predictions_summary,
             "labels_available": self.labels_available,
+            "labeled_count": self.labeled_count,
+            "total_count": self.total_count,
+            "label_coverage": self.label_coverage,
         }
 
 
@@ -108,6 +113,9 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
     if batch.X.empty:
         raise ModelEvaluationError(f"Batch {batch.metadata.batch_id} feature matrix X is empty.")
 
+    if batch.metadata.row_count != len(batch.X):
+        raise ModelEvaluationError("Feature and metadata row counts must match.")
+
     # Profile prediction execution
     try:
         with profile_execution() as prof:
@@ -121,39 +129,29 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
                     if 1 in classes:
                         pos_idx = classes.index(1)
                         pos_proba = proba_matrix[:, pos_idx]
-                    elif proba_matrix.ndim == 2 and proba_matrix.shape[1] >= 2:
-                        pos_proba = proba_matrix[:, 1]
+                        if (pos_proba.ndim != 1 or len(pos_proba) != len(batch.X)
+                                or not np.isfinite(pos_proba).all()
+                                or ((pos_proba < 0) | (pos_proba > 1)).any()):
+                            pos_proba = None
                 except Exception:
                     pos_proba = None
         prof_res = prof.result
     except Exception as e:
         raise ModelEvaluationError(f"Inference execution failed on batch {batch.metadata.batch_id}: {e}") from e
 
-    # Check if ground-truth labels are available
-    has_labels = hasattr(batch, "y") and batch.y is not None
-    if has_labels:
-        try:
-            y_ser = pd.Series(batch.y)
-            if len(y_ser) == 0 or y_ser.dropna().empty:
-                has_labels = False
-        except Exception:
-            has_labels = False
-
-    if has_labels:
-        # Calculate supervised evaluation metrics for positive class 1
-        y_true = np.asarray(batch.y)
-        f1 = float(f1_score(y_true, y_pred, pos_label=1, zero_division=0.0))
-        precision = float(precision_score(y_true, y_pred, pos_label=1, zero_division=0.0))
-        recall = float(recall_score(y_true, y_pred, pos_label=1, zero_division=0.0))
-        stockout_incidence = float((y_true == 1).mean()) if len(y_true) > 0 else 0.0
-        true_stockout_count = int((y_true == 1).sum())
-        true_instock_count = int((y_true == 0).sum())
-        metrics_dict: dict[str, Optional[float]] = {"f1": f1, "precision": precision, "recall": recall}
-    else:
-        metrics_dict = {"f1": None, "precision": None, "recall": None}
-        stockout_incidence = None
-        true_stockout_count = None
-        true_instock_count = None
+    try:
+        if len(y_pred) != len(batch.X):
+            raise ModelEvaluationError("Prediction, feature and metadata row counts must match.")
+        performance = evaluate_batch_performance(getattr(batch, "y", None), y_pred)
+    except (PerformanceEvaluationError, TypeError) as exc:
+        raise ModelEvaluationError(f"Invalid batch evaluation data: {exc}") from exc
+    y_pred = np.asarray(y_pred, dtype=int)
+    has_labels = performance.labels_available
+    metrics_dict = {"f1": performance.f1, "precision": performance.precision, "recall": performance.recall}
+    stockout_incidence = performance.stockout_incidence
+    y_true = np.asarray(batch.y) if has_labels else None
+    true_stockout_count = int((y_true == 1).sum()) if has_labels else None
+    true_instock_count = int((y_true == 0).sum()) if has_labels else None
 
     # Calculate predicted rate
     predicted_stockout_rate = float((y_pred == 1).mean()) if len(y_pred) > 0 else 0.0
@@ -184,6 +182,9 @@ def score_batch(model: Any, batch: BatchSlice) -> BatchPredictionResult:
         },
         predictions_summary=predictions_summary,
         labels_available=has_labels,
+        labeled_count=performance.labeled_count,
+        total_count=performance.total_count,
+        label_coverage=performance.label_coverage,
     )
 
 

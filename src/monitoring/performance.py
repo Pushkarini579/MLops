@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any, Optional, Sequence
 import numpy as np
 import pandas as pd
+from src.data_engine.contracts import is_binary_label, binary_label_series
 from sklearn.metrics import f1_score, precision_score, recall_score
 
 
@@ -50,7 +51,10 @@ class BatchPerformanceResult:
         precision: Precision for positive class 1, or None if labels are unavailable.
         recall: Recall for positive class 1, or None if labels are unavailable.
         stockout_incidence: Ground-truth positive class rate, or None if labels are unavailable.
-        labels_available: True if valid ground truth labels are present for this batch.
+        labels_available: True only when every prediction has a valid binary label.
+        labeled_count: Number of observed, valid binary labels.
+        total_count: Number of predictions (full batch denominator).
+        label_coverage: labeled_count / total_count, including for partial batches.
         delta_f1: Performance decay (baseline_f1 - f1), or None if labels or baseline unavailable.
         performance_status: Qualitative health assessment (healthy, degraded, unlabeled, etc.).
         baseline_f1: Reference baseline F1 score used for decay comparison.
@@ -67,6 +71,9 @@ class BatchPerformanceResult:
     baseline_f1: Optional[float] = None
     decay_threshold: Optional[float] = None
     message: Optional[str] = None
+    labeled_count: int = 0
+    total_count: int = 0
+    label_coverage: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to a clean, JSON-serializable dictionary."""
@@ -81,6 +88,9 @@ class BatchPerformanceResult:
             "baseline_f1": round(float(self.baseline_f1), 4) if self.baseline_f1 is not None else None,
             "decay_threshold": round(float(self.decay_threshold), 4) if self.decay_threshold is not None else None,
             "message": self.message,
+            "labeled_count": self.labeled_count,
+            "total_count": self.total_count,
+            "label_coverage": self.label_coverage,
         }
 
 
@@ -95,7 +105,8 @@ def evaluate_batch_performance(
     """Evaluate batch predictions against ground truth labels with decay tracking.
 
     Args:
-        y_true: Ground truth binary target sequence, or None if batch is unlabeled.
+        y_true: Binary target sequence, or None/empty if unavailable. Partial labels
+            are validated but suppress all supervised metrics; rows are never dropped.
         y_pred: Model predictions sequence (binary 0 or 1).
         baseline_f1: Measured model-specific baseline, or None when evidence is unavailable.
         decay_threshold: Hypothesis threshold for significant decay. Defaults to 0.15.
@@ -113,66 +124,31 @@ def evaluate_batch_performance(
         raise PerformanceEvaluationError("Predictions y_pred cannot be None.")
 
     try:
-        pred_arr = np.asarray(y_pred, dtype=float)
+        pred_arr = np.asarray(y_pred, dtype=object)
     except (ValueError, TypeError) as e:
         raise PerformanceEvaluationError(f"Cannot convert predictions to numeric array: {e}") from e
 
     if pred_arr.ndim != 1 or len(pred_arr) == 0:
         raise PerformanceEvaluationError("Predictions y_pred must be a non-empty 1D array.")
 
-    # Validate predictions binary values
-    unique_preds = set(np.unique(pred_arr))
-    if not unique_preds.issubset({0, 1, 0.0, 1.0}):
-        raise PerformanceEvaluationError(
-            f"Predictions must contain only binary values in {{0, 1}}, got {unique_preds}."
-        )
-
-    # Handle unlabeled batch case: y_true is None, empty, or all NaN
-    if y_true is None:
+    if not all(is_binary_label(value) for value in pred_arr):
+        raise PerformanceEvaluationError("Predictions must contain only binary values in {0, 1}; booleans and strings are invalid.")
+    try:
+        true_series = binary_label_series(y_true, expected_length=len(pred_arr))
+    except ValueError as exc:
+        raise PerformanceEvaluationError(str(exc)) from exc
+    labeled_count = int(true_series.notna().sum())
+    total_count = len(pred_arr)
+    label_coverage = labeled_count / total_count
+    if labeled_count < total_count:
         return BatchPerformanceResult(
-            f1=None,
-            precision=None,
-            recall=None,
-            stockout_incidence=None,
-            labels_available=False,
-            delta_f1=None,
+            f1=None, precision=None, recall=None, stockout_incidence=None,
+            labels_available=False, delta_f1=None,
             performance_status=PerformanceStatus.UNLABELED,
-            baseline_f1=baseline_f1,
-            decay_threshold=decay_threshold,
-            message="Ground-truth labels unavailable for this batch; supervised metrics bypassed.",
+            baseline_f1=baseline_f1, decay_threshold=decay_threshold,
+            message=f"Only {labeled_count}/{total_count} labels available; complete labels required for supervised metrics and retraining decisions.",
+            labeled_count=labeled_count, total_count=total_count, label_coverage=label_coverage,
         )
-
-    true_series = pd.Series(y_true)
-    # Check if empty or all-null
-    if len(true_series) == 0 or true_series.dropna().empty:
-        return BatchPerformanceResult(
-            f1=None,
-            precision=None,
-            recall=None,
-            stockout_incidence=None,
-            labels_available=False,
-            delta_f1=None,
-            performance_status=PerformanceStatus.UNLABELED,
-            baseline_f1=baseline_f1,
-            decay_threshold=decay_threshold,
-            message="Evaluation batch contains 0 labeled rows; supervised metrics bypassed.",
-        )
-
-    if len(true_series) != len(pred_arr):
-        raise PerformanceEvaluationError(
-            f"Dimension mismatch: ground truth labels ({len(true_series)}) != predictions ({len(pred_arr)})."
-        )
-
-    if true_series.isna().any():
-        raise PerformanceEvaluationError("Ground truth labels contain NaN or missing values.")
-
-    # Validate target labels are strictly binary
-    unique_trues = set(true_series.unique())
-    if not unique_trues.issubset({0, 1, 0.0, 1.0}):
-        raise PerformanceEvaluationError(
-            f"Ground truth target labels must be binary values in {{0, 1}}, found: {unique_trues}."
-        )
-
     true_arr = true_series.values.astype(int)
     pred_arr = pred_arr.astype(int)
 
@@ -219,4 +195,5 @@ def evaluate_batch_performance(
         baseline_f1=baseline_f1,
         decay_threshold=decay_threshold,
         message=msg,
+        labeled_count=labeled_count, total_count=total_count, label_coverage=label_coverage,
     )
