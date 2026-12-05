@@ -1,4 +1,4 @@
-name: Backend import and startup smoke tests
+name: Backend import, startup and artifact integrity tests
 
 on:
   push:
@@ -25,8 +25,11 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Check fresh-process imports and API startup
+      - name: Check imports, startup and artifact lifecycle
         run: >-
           python -m pytest -q
           tests/test_import_startup.py
+          tests/test_artifact_integrity.py
+          tests/test_registry.py
+          tests/test_quality_gate.py
           tests/test_batch_generator.py::test_fresh_process_import_isolation

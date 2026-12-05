@@ -10,6 +10,7 @@ Verifies:
 """
 
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1652,6 +1653,9 @@ def test_api_registry_full_promote_health_alert_and_instant_rollback(
         champion_preserved=False,
         config=QualityGateConfig(),
         candidate_path=str(cand_path),
+        candidate_sha256=hashlib.sha256(cand_path.read_bytes()).hexdigest(),
+        champion_sha256=hashlib.sha256(isolate_model_path.read_bytes()).hexdigest(),
+        champion_version="v1",
     )
     PROCESSED_GATE_OBJECTS[2] = promoted_gate
     res_prom = client.post("/api/registry/promote?batch_id=2")

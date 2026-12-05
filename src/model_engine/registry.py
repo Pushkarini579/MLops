@@ -17,19 +17,24 @@ Provides safe, atomic model lifecycle governance:
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-import hashlib
+from functools import wraps
 import json
 import math
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any, Optional
 
+from filelock import FileLock
+
+from src.model_engine.artifacts import (
+    ArtifactIntegrityError, persist_snapshot, read_model_artifact,
+)
 from src.model_engine.quality_gate import QualityGateResult
 from src.model_engine.trainer import (
     DEFAULT_MODEL_PATH,
     ModelEngineError,
-    load_trained_model,
 )
 
 
@@ -53,29 +58,30 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _compute_file_sha256(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically persist registry JSON via PID-scoped temp file + os.replace."""
+    """Publish complete JSON using a unique same-directory temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     serialized = json.dumps(payload, indent=2, allow_nan=False)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(name)
     try:
-        tmp_path.write_text(serialized + "\n", encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(serialized + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _locked_mutation(method):
+    """Serialize registry read/verify/update cycles across threads and processes."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self.registry_path) + ".lock", timeout=30):
+            return method(self, *args, **kwargs)
+    return wrapped
 
 
 @dataclass(frozen=True)
@@ -170,7 +176,7 @@ class ModelRegistry:
     """Persistent, atomic JSON model registry managing champion lineage and rollback."""
 
     def __init__(self, registry_path: str | Path = DEFAULT_REGISTRY_PATH) -> None:
-        self.registry_path = Path(registry_path)
+        self.registry_path = Path(registry_path).resolve()
 
     def _load_raw(self) -> dict[str, Any]:
         if not self.registry_path.is_file():
@@ -194,6 +200,7 @@ class ModelRegistry:
         data["updated_at"] = _utc_now_iso()
         _atomic_write_json(self.registry_path, data)
 
+    @_locked_mutation
     def ensure_baseline_registered(
         self,
         baseline_artifact_path: str | Path = DEFAULT_MODEL_PATH,
@@ -214,7 +221,11 @@ class ModelRegistry:
                 f"Cannot initialize registry: baseline model artifact not found at '{artifact}'."
             )
 
-        sha = _compute_file_sha256(artifact)
+        try:
+            _, sha, payload = read_model_artifact(artifact)
+            artifact, _ = persist_snapshot(payload, self.registry_path.parent / "artifacts")
+        except ArtifactIntegrityError as exc:
+            raise RegistryError(str(exc)) from exc
         now = _utc_now_iso()
         metrics = baseline_metrics if baseline_metrics is not None else {
             "f1": 0.6921,
@@ -242,6 +253,35 @@ class ModelRegistry:
         })
         self._save_raw(data)
         return v1
+
+    @_locked_mutation
+    def migrate_legacy_artifacts(self) -> int:
+        """Freeze legacy mutable paths only when their original SHA-256 still matches.
+
+        Explicit rollout operation: never bless overwritten legacy bytes by replacing
+        recorded hashes. No registry JSON is changed if any source fails verification.
+        """
+        data = self._load_raw()
+        migrated = 0
+        directory = self.registry_path.parent / "artifacts"
+        for entry in data["versions"]:
+            expected_path = directory / f"{entry['sha256']}.joblib"
+            if Path(entry["artifact_path"]).resolve() == expected_path.resolve():
+                continue
+            try:
+                _, _, payload = read_model_artifact(entry["artifact_path"], entry["sha256"])
+                frozen_path, _ = persist_snapshot(payload, directory)
+            except ArtifactIntegrityError as exc:
+                raise RegistryError(str(exc)) from exc
+            entry["artifact_path"] = str(frozen_path)
+            migrated += 1
+        if migrated:
+            data["audit_log"].append({
+                "timestamp": _utc_now_iso(), "event": "FREEZE_LEGACY_ARTIFACTS",
+                "detail": f"Migrated {migrated} verified artifacts to content-addressed storage.",
+            })
+            self._save_raw(data)
+        return migrated
 
     def get_active_version(self) -> Optional[ModelVersionRecord]:
         """Return the currently active ModelVersionRecord, or None if registry is empty."""
@@ -298,10 +338,14 @@ class ModelRegistry:
                 f"Active model '{active.version_id}' artifact missing on disk at '{artifact}'."
             )
         t0 = time.perf_counter()
-        model = load_trained_model(artifact)
+        try:
+            model, _, _ = read_model_artifact(artifact, active.sha256)
+        except ArtifactIntegrityError as exc:
+            raise RegistryError(str(exc)) from exc
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return model, active, latency_ms
 
+    @_locked_mutation
     def promote_validated_candidate(
         self,
         gate_result: QualityGateResult,
@@ -330,14 +374,29 @@ class ModelRegistry:
         if not cand_path.is_file():
             raise RegistryError(f"Candidate artifact file not found on disk at '{cand_path}'.")
 
-        # Verify deserialization before mutating active pointer
-        try:
-            load_trained_model(cand_path)
-        except Exception as e:
-            raise RegistryError(f"Candidate artifact at '{cand_path}' failed deserialization check: {e}") from e
-
+        # Legacy/unbound verdicts are not promotable. Hash the exact bytes we load.
+        if not all((gate_result.candidate_sha256, gate_result.champion_sha256,
+                    gate_result.champion_version, gate_result.evaluation_id)):
+            raise RegistryError("Quality gate is not artifact-bound; re-evaluate the candidate before promotion.")
         data = self._load_raw()
         prev_active_id = data.get("active_version")
+        active = next((v for v in data["versions"] if v["version_id"] == prev_active_id), None)
+        if active is None:
+            raise RegistryError("Cannot promote without a registered active champion.")
+        if (
+            gate_result.champion_sha256 != active["sha256"]
+            or gate_result.champion_version != prev_active_id
+        ):
+            raise RegistryError("Champion changed since evaluation; re-evaluate the candidate.")
+        try:
+            read_model_artifact(active["artifact_path"], active["sha256"])
+            _, candidate_sha, payload = read_model_artifact(cand_path, gate_result.candidate_sha256)
+            # A verdict cannot be replayed into multiple model versions, even after rollback.
+            if any(v.get("promotion_id") == gate_result.evaluation_id for v in data["versions"]):
+                raise RegistryError("This quality-gate evaluation has already been promoted.")
+            cand_path, _ = persist_snapshot(payload, self.registry_path.parent / "artifacts")
+        except ArtifactIntegrityError as exc:
+            raise RegistryError(str(exc)) from exc
 
         # Archive current active champion without deleting its binary
         for entry in data["versions"]:
@@ -354,7 +413,7 @@ class ModelRegistry:
         new_record = ModelVersionRecord(
             version_id=new_version_id,
             artifact_path=str(cand_path).replace("\\", "/"),
-            sha256=_compute_file_sha256(cand_path),
+            sha256=candidate_sha,
             created_at=now,
             status=ModelVersionStatus.ACTIVE_CHAMPION,
             metrics={
@@ -367,7 +426,9 @@ class ModelRegistry:
             notes=notes or gate_result.reason,
         )
 
-        data["versions"].append(new_record.to_dict())
+        version_entry = new_record.to_dict()
+        version_entry["promotion_id"] = gate_result.evaluation_id
+        data["versions"].append(version_entry)
         data["previous_active_version"] = prev_active_id
         data["active_version"] = new_version_id
         data["audit_log"].append({
@@ -380,6 +441,7 @@ class ModelRegistry:
         self._save_raw(data)
         return new_record
 
+    @_locked_mutation
     def rollback_model(
         self,
         target_version: Optional[str] = None,
@@ -434,7 +496,7 @@ class ModelRegistry:
         # Verify target binary deserializes cleanly and time deserialization latency
         t_deser_start = time.perf_counter()
         try:
-            load_trained_model(target_artifact)
+            read_model_artifact(target_artifact, target_entry["sha256"])
         except Exception as e:
             raise RegistryError(
                 f"Cannot rollback to '{resolved_target}': artifact deserialization failed: {e}"

@@ -13,14 +13,16 @@ approved for promotion over the active Champion Model:
 - Champion Isolation: Rejected (or unpromoted) candidates leave Champion v1 strictly intact.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import math
 from pathlib import Path
 from typing import Any, Optional, Sequence
+from uuid import uuid4
 import numpy as np
 import pandas as pd
 
+from src.model_engine.artifacts import ArtifactIntegrityError, read_model_artifact
 from src.cost_engine.policy_gate import PolicyDecision
 from src.cost_engine.pricing_proxy import estimate_cost_from_profile
 from src.model_engine.trainer import (
@@ -145,6 +147,10 @@ class QualityGateResult:
     champion_path: Optional[str] = None
     training_profile: Optional[dict[str, Any]] = None
     training_cost_estimate: Optional[dict[str, Any]] = None
+    candidate_sha256: Optional[str] = None
+    champion_sha256: Optional[str] = None
+    champion_version: Optional[str] = None
+    evaluation_id: str = field(default_factory=lambda: uuid4().hex)
 
     @property
     def is_promoted(self) -> bool:
@@ -175,6 +181,10 @@ class QualityGateResult:
             },
             "config": self.config.to_dict(),
             "validation_date_range": list(self.validation_date_range) if self.validation_date_range is not None else None,
+            "evaluation_id": self.evaluation_id,
+            "candidate_sha256": self.candidate_sha256,
+            "champion_sha256": self.champion_sha256,
+            "champion_version": self.champion_version,
             "candidate_path": self.candidate_path,
             "champion_path": self.champion_path,
             "training_profile": self.training_profile,
@@ -195,6 +205,7 @@ def evaluate_candidate_quality_gate(
     champion_path: Optional[str] = None,
     training_profile: Optional[dict[str, Any]] = None,
     training_cost_estimate: Optional[dict[str, Any]] = None,
+    champion_version: Optional[str] = None,
 ) -> QualityGateResult:
     """Evaluate Champion vs. Candidate on an identical held-out validation split.
 
@@ -211,10 +222,11 @@ def evaluate_candidate_quality_gate(
         train_max_date: Optional latest training date; if supplied with val_min_date, strictly enforces
             train_max_date < val_min_date to prevent evaluating candidates on training data.
         val_min_date: Optional earliest validation date.
-        candidate_path: Optional serialized candidate artifact path for audit logging.
-        champion_path: Optional serialized champion artifact path for audit logging.
+        candidate_path: Optional trusted artifact to load and benchmark; its hash binds the verdict.
+        champion_path: Optional trusted champion artifact to load and benchmark.
         training_profile: Optional serialized ProfileResult dictionary from candidate training.
         training_cost_estimate: Optional serialized ComputeCostEstimate dictionary.
+        champion_version: Registry version evaluated; required with both artifact paths for promotion.
 
     Returns:
         Immutable QualityGateResult with PROMOTED or REJECTED verdict and delta metrics.
@@ -249,6 +261,17 @@ def evaluate_candidate_quality_gate(
                 f"which overlaps or precedes training max date '{train_max_date}'. "
                 f"Candidates must never be evaluated on training data."
             )
+
+    # When artifact paths are supplied, benchmark exactly the bytes identified by
+    # the verdict. In-memory-only comparisons remain supported but not promotable.
+    champion_sha = candidate_sha = None
+    try:
+        if champion_path is not None:
+            champion_model, champion_sha, _ = read_model_artifact(champion_path)
+        if candidate_path is not None:
+            candidate_model, candidate_sha, _ = read_model_artifact(candidate_path)
+    except ArtifactIntegrityError as exc:
+        raise QualityGateError(str(exc)) from exc
 
     # Evaluate both models identically on the exact same held-out validation split
     champ_raw = evaluate_model(champion_model, X_val, y_val)
@@ -333,6 +356,9 @@ def evaluate_candidate_quality_gate(
         validation_date_range=validation_date_range,
         candidate_path=candidate_path,
         champion_path=champion_path,
+        candidate_sha256=candidate_sha,
+        champion_sha256=champion_sha,
+        champion_version=champion_version,
         training_profile=training_profile,
         training_cost_estimate=training_cost_estimate,
     )
@@ -353,8 +379,13 @@ def train_and_gate_candidate(
     n_estimators: int = 100,
     n_jobs: Optional[int] = -1,
     validate_input: bool = True,
+    champion_version: Optional[str] = None,
 ) -> tuple[TrainResult, QualityGateResult]:
     """Policy-gated orchestration: train isolated candidate on accumulated data and run Quality Gate.
+
+    The candidate output path is a naming template; the actual path is returned
+    in TrainResult.model_path under a unique candidates/<run-id>/ directory.
+    Supply champion_version when the resulting verdict will be used for promotion.
 
     Enforces:
     1. Candidate training executes ONLY when `policy_decision.is_retraining_approved` is True.
@@ -381,6 +412,13 @@ def train_and_gate_candidate(
         )
 
     features = list(feature_columns) if feature_columns is not None else list(DEFAULT_FEATURE_COLUMNS)
+
+    # Treat the requested candidate path as a naming template. Each evaluation
+    # gets its own run directory so a later run cannot replace an earlier model.
+    requested_path = Path(candidate_output_path)
+    if requested_path.resolve() == Path(champion_path).resolve():
+        raise QualityGateError("Candidate path conflicts with champion path.")
+    candidate_output_path = requested_path.parent / "candidates" / uuid4().hex / requested_path.name
 
     # 1. Train isolated candidate model with profiling and atomic serialization
     train_result = train_candidate_model(
@@ -427,6 +465,7 @@ def train_and_gate_candidate(
         champion_path=str(champion_path),
         training_profile=train_result.profile.to_dict(),
         training_cost_estimate=cost_estimate.to_dict(),
+        champion_version=champion_version,
     )
 
     return train_result, gate_result

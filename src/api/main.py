@@ -9,6 +9,7 @@ Exposes REST API endpoints for:
 """
 
 import io
+from dataclasses import replace
 import math
 import os
 from pathlib import Path
@@ -455,37 +456,32 @@ def get_health() -> dict[str, str]:
 
 @app.get("/api/model/status")
 def get_model_status() -> dict[str, Any]:
-    """Inspect the persistent model artifact on disk without loading automatically on page load."""
+    """Report the same registry-selected artifact used by batch inference."""
     model_path = get_configured_model_path()
-    if not model_path.is_file():
-        return {
-            "exists": False,
-            "model_path": str(model_path),
-            "status": "not_trained",
-            "message": "No baseline model artifact saved yet.",
-            "file_size_kb": None,
-            "architecture": None,
-        }
-
     try:
-        model = load_trained_model(model_path)
-        size_kb = round(model_path.stat().st_size / 1024, 2)
+        registry = get_initialized_registry()
+        active = registry.get_active_version()
+        if active is None:
+            return {
+                "exists": False, "model_path": str(model_path), "status": "not_trained",
+                "message": "No baseline model artifact saved yet.",
+                "file_size_kb": None, "architecture": None,
+            }
+        model_path = Path(active.artifact_path)
+        model, active, _ = registry.load_active_model()
+        model_path = Path(active.artifact_path)
         return {
-            "exists": True,
-            "model_path": str(model_path),
-            "status": "active",
-            "message": "Baseline Champion Model is persisted and operational.",
-            "file_size_kb": size_kb,
+            "exists": True, "model_path": active.artifact_path, "status": "active",
+            "message": f"Champion {active.version_id} is persisted and operational.",
+            "model_version": active.version_id, "model_sha256": active.sha256,
+            "file_size_kb": round(model_path.stat().st_size / 1024, 2),
             "architecture": type(model).__name__,
         }
-    except Exception as e:
+    except Exception as exc:
         return {
-            "exists": True,
-            "model_path": str(model_path),
-            "status": "corrupted",
-            "message": f"Artifact exists but could not be loaded: {e}",
-            "file_size_kb": round(model_path.stat().st_size / 1024, 2),
-            "architecture": None,
+            "exists": model_path.is_file(), "model_path": str(model_path),
+            "status": "corrupted", "message": f"Active artifact could not be loaded: {exc}",
+            "file_size_kb": None, "architecture": None,
         }
 
 
@@ -767,8 +763,8 @@ def get_batches_summary() -> dict[str, Any]:
             }
             batch_list.append(b_dict)
 
-        model_path = get_configured_model_path()
-        model_ready = model_path.is_file()
+        active = get_initialized_registry().get_active_version()
+        model_ready = active is not None and Path(active.artifact_path).is_file()
         latest_arena = (
             PROCESSED_CANDIDATE_ARENA[max(PROCESSED_CANDIDATE_ARENA.keys())]
             if PROCESSED_CANDIDATE_ARENA
@@ -917,12 +913,17 @@ def predict_batch(
     else:
         effective_cost_config = None
 
-    # Check model artifact availability
-    model_path = get_configured_model_path()
-    if not model_path.is_file():
+    # The configured baseline seeds an empty registry only. Once initialized,
+    # the active registry pointer is authoritative, even if the seed is removed.
+    try:
+        registry = get_initialized_registry()
+        active = registry.get_active_version()
+    except RegistryError as exc:
+        raise HTTPException(status_code=500, detail=f"Registry resolution failed: {exc}") from exc
+    if active is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Champion baseline model not found at {model_path}. Train baseline model before processing batches.",
+            detail="Champion baseline model not found. Train baseline model before processing batches.",
         )
 
     # Enforce strict chronological order
@@ -982,7 +983,7 @@ def predict_batch(
             "success": True,
             "already_processed": True,
             "batch_id": batch_id,
-            "message": f"Batch {batch_id} has already been evaluated against Champion Model v1.",
+            "message": f"Batch {batch_id} has already been evaluated against Champion {cached_result.model_version}.",
             "result": cached_result.to_dict(),
             "drift": cached_drift.to_dict() if cached_drift is not None else None,
             "performance": current_perf.to_dict() if current_perf is not None else None,
@@ -991,13 +992,13 @@ def predict_batch(
             "cost_ledger": build_cost_ledger_summary(),
         }
 
-    # Load model (strictly read-only)
+    # Resolve the model and provenance together; never silently fall back to v1.
     try:
-        model = load_trained_model(model_path)
+        model, active, _ = registry.load_active_model()
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load baseline model artifact: {e}",
+            detail=f"Failed to load active champion model artifact: {e}",
         )
 
     # Load sample data and generate target batch slice
@@ -1025,7 +1026,11 @@ def predict_batch(
 
     # Score fixed model on batch
     try:
-        eval_result = score_batch(model, target_batch)
+        eval_result = replace(
+            score_batch(model, target_batch),
+            model_version=active.version_id,
+            model_sha256=active.sha256,
+        )
     except ModelEvaluationError as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1128,7 +1133,7 @@ def predict_batch(
         "success": True,
         "already_processed": False,
         "batch_id": batch_id,
-        "message": f"Batch {batch_id} ({eval_result.start_date} to {eval_result.end_date}) successfully scored against Champion Model v1.",
+        "message": f"Batch {batch_id} ({eval_result.start_date} to {eval_result.end_date}) successfully scored against Champion {active.version_id}.",
         "result": eval_result.to_dict(),
         "drift": drift_report.to_dict(),
         "performance": perf_result.to_dict(),
@@ -1204,12 +1209,9 @@ def evaluate_candidate_arena(
             ),
         )
 
-    champion_path = get_configured_model_path()
-    if not champion_path.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Champion baseline model not found at {champion_path}.",
-        )
+    registry = get_initialized_registry()
+    if registry.get_active_version() is None:
+        raise HTTPException(status_code=404, detail="Champion baseline model not found.")
 
     if not SAMPLE_PATH.is_file():
         raise HTTPException(
@@ -1218,7 +1220,8 @@ def evaluate_candidate_arena(
         )
 
     try:
-        champion_model = load_trained_model(champion_path)
+        champion_model, champion_record, _ = registry.load_active_model()
+        champion_path = Path(champion_record.artifact_path)
         df = pd.read_csv(SAMPLE_PATH)
         ref_df, batches = generate_chronological_batches(df)
 
@@ -1244,6 +1247,7 @@ def evaluate_candidate_arena(
             policy_decision=policy_decision,
             candidate_output_path=candidate_path,
             champion_path=champion_path,
+            champion_version=champion_record.version_id,
             gate_config=gate_config,
             val_ratio=val_ratio,
             random_state=42,
@@ -1468,13 +1472,10 @@ def execute_demonstration_scenario(
     decay_threshold: Optional[float] = None,
     psi_threshold: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Execute a reproducible 6-batch demonstration scenario against persisted Champion v1."""
-    model_path = get_configured_model_path()
-    if not model_path.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Champion baseline model not found at {model_path}. Train baseline model first.",
-        )
+    """Execute a demonstration using a verified snapshot of the active champion."""
+    registry = get_initialized_registry()
+    if registry.get_active_version() is None:
+        raise HTTPException(status_code=404, detail="Champion baseline model not found. Train baseline model first.")
 
     if not SAMPLE_PATH.is_file():
         raise HTTPException(
@@ -1517,10 +1518,12 @@ def execute_demonstration_scenario(
         )
 
     try:
+        champion_model, champion_record, _ = registry.load_active_model()
         run_res = run_scenario(
             scenario_id=scenario_id,
             dataset_path=SAMPLE_PATH,
-            model_path=model_path,
+            model_path=champion_record.artifact_path,
+            champion_model=champion_model,
             baseline_f1=DEFAULT_BASELINE_F1,
             policy_config=policy_cfg,
             cost_config=cost_cfg,
@@ -1548,6 +1551,8 @@ def execute_demonstration_scenario(
             f"{run_res.economic_ledger.retrains_avoided}/{run_res.economic_ledger.naive_retrains} "
             f"retrains ({run_res.economic_ledger.retrain_reduction_pct:.1f}% reduction)."
         ),
+        "model_version": champion_record.version_id,
+        "model_sha256": champion_record.sha256,
         "run": run_res.to_dict(),
         "cumulative_economic_ledger": cumulative_ledger.to_dict(),
     }
