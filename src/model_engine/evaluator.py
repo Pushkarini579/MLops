@@ -8,6 +8,8 @@ Evaluates a fixed Champion Model against sequential chronological batch slices:
 - Generates compact, JSON-serializable evaluation summaries without storing large arrays.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 import numpy as np
