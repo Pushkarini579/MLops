@@ -11,7 +11,10 @@ Exposes REST API endpoints for:
 import io
 import hashlib
 from functools import wraps
-import threading
+import copy
+import json
+import logging
+from contextlib import asynccontextmanager
 from uuid import uuid4
 import sklearn
 from dataclasses import replace
@@ -21,6 +24,11 @@ from pathlib import Path
 from typing import Any, Optional
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.encoders import jsonable_encoder
+
+from src.api.runtime import RuntimeCoordinator, RuntimeBusyError
+from src.model_engine.limits import TRAINING_LIMITS, TrainingCapacityError
+from src.data_engine.contracts import MAX_CSV_BYTES
 import pandas as pd
 from pydantic import BaseModel, Field
 
@@ -130,16 +138,91 @@ from src.model_engine.governance import ExecutionJournal, GovernanceConflict, fi
 from src.model_engine.metadata import dataframe_fingerprint
 
 
-_GOVERNANCE_LOCK = threading.RLock()
+_RUNTIME = RuntimeCoordinator()
+_GOVERNANCE_LOCK = _RUNTIME.lock
+_RUNTIME_SCOPE = None
+
+
+def _cache_maps():
+    return {name: value for name, value in globals().items()
+            if (name.startswith("PROCESSED_") or name == "SCENARIO_RUN_CACHE") and isinstance(value, dict)}
+
+
+def _clear_runtime_caches():
+    global _FITTED_DRIFT_DETECTOR, _FITTED_DRIFT_DATASET_SHA
+    for cache in _cache_maps().values():
+        cache.clear()
+    _FITTED_DRIFT_DETECTOR = None
+    _FITTED_DRIFT_DATASET_SHA = None
 
 
 def _governed(method):
-    """Coordinate process-local batch caches with successful execution checkpoints."""
+    """Publish detached JSON only after a complete, rollback-safe cache update.
+
+    Registry, journal and artifact writes have their own durable transactions;
+    a later response failure must never erase completed physical training work.
+    """
     @wraps(method)
     def wrapped(*args, **kwargs):
-        with _GOVERNANCE_LOCK:
-            return method(*args, **kwargs)
+        global _RUNTIME_SCOPE, _FITTED_DRIFT_DETECTOR, _FITTED_DRIFT_DATASET_SHA
+        if not _GOVERNANCE_LOCK.acquire(timeout=2.0):
+            raise HTTPException(status_code=503, detail="Runtime is busy; retry after the active operation.", headers={"Retry-After": "2"})
+        try:
+            try:
+                path = get_configured_registry_path().resolve()
+                _RUNTIME.ensure_owner(path)
+                journal = get_execution_journal()
+                scope = (str(path), journal.current_run())
+                if _RUNTIME_SCOPE != scope:
+                    _clear_runtime_caches()
+                    _RUNTIME_SCOPE = scope
+                completed_before = set(journal.successful_batches(scope[1]))
+                snapshots = copy.deepcopy(_cache_maps())
+                detector = (_FITTED_DRIFT_DETECTOR, _FITTED_DRIFT_DATASET_SHA)
+                try:
+                    result = jsonable_encoder(method(*args, **kwargs))
+                    # FastAPI serializes after returning from the endpoint. Validate
+                    # here while rollback is still possible; detach mutable maps too.
+                    json.dumps(result, allow_nan=False)
+                    return result
+                except Exception:
+                    for name, snapshot in snapshots.items():
+                        cache = globals()[name]
+                        cache.clear()
+                        cache.update(snapshot)
+                    _FITTED_DRIFT_DETECTOR, _FITTED_DRIFT_DATASET_SHA = detector
+                    # Physical training is a separate durable commit boundary.
+                    # Restore completed-work cooldown even if the later gate or
+                    # response failed; never roll back the execution journal.
+                    try:
+                        if journal.current_run() == scope[1]:
+                            new_completions = set(journal.successful_batches(scope[1])) - completed_before
+                            if new_completions:
+                                _refresh_execution_state(min(new_completions))
+                        else:
+                            _clear_runtime_caches()
+                    except Exception:
+                        logging.getLogger(__name__).exception("Runtime checkpoint reconciliation deferred; durable execution retained")
+                    raise
+            except (RuntimeBusyError, TrainingCapacityError) as exc:
+                raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "2"}) from exc
+        finally:
+            _GOVERNANCE_LOCK.release()
     return wrapped
+
+
+@asynccontextmanager
+async def _lifespan(app):
+    # No data/model is required for health or OpenAPI startup. Ownership is lazy
+    # on the first stateful route and held until shutdown (or process exit).
+    try:
+        yield
+    finally:
+        global _RUNTIME_SCOPE
+        with _GOVERNANCE_LOCK:
+            _RUNTIME.close()
+            _clear_runtime_caches()
+            _RUNTIME_SCOPE = None
 
 
 def get_execution_journal() -> ExecutionJournal:
@@ -147,11 +230,16 @@ def get_execution_journal() -> ExecutionJournal:
 
 
 def _sample_snapshot():
-    payload = SAMPLE_PATH.read_bytes()
+    with SAMPLE_PATH.open("rb") as stream:
+        payload = stream.read(MAX_CSV_BYTES + 1)
     try:
         df = read_dataset_csv(io.BytesIO(payload))
         validate_dataset(df, allow_missing_labels=True)
-        return df, hashlib.sha256(payload).hexdigest()
+        digest = hashlib.sha256(payload).hexdigest()
+        get_execution_journal().current_run(digest)
+        return df, digest
+    except GovernanceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (SchemaValidationError, DataQualityError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Data contract validation failed: {exc}") from exc
 
@@ -170,6 +258,7 @@ CALIBRATED_SCALING_MODEL = RuntimeScalingModel(
 )
 
 app = FastAPI(
+    lifespan=_lifespan,
     title="SmartRetrain API",
     version="1.0.0",
     description="Backend API for SmartRetrain Cost-Aware Retraining Pipeline (Iteration 9)",
@@ -358,6 +447,7 @@ def _recompute_batch_policy_and_cascade(
     sorted_ids = sorted(PROCESSED_BATCHES.keys())
     journal = get_execution_journal()
     completed_batches = journal.successful_batches(journal.current_run())
+    staged = {name: dict(cache) for name, cache in _cache_maps().items()}
     updated_target_perf: Optional[BatchPerformanceResult] = None
     updated_target_decision: Optional[PolicyDecision] = None
 
@@ -366,7 +456,7 @@ def _recompute_batch_policy_and_cascade(
             continue
 
         prev_state = (
-            PROCESSED_POLICY_STATE_AFTER.get(b_id - 1, PolicyState())
+            staged["PROCESSED_POLICY_STATE_AFTER"].get(b_id - 1, PolicyState())
             if b_id > 1
             else PolicyState()
         )
@@ -412,17 +502,20 @@ def _recompute_batch_policy_and_cascade(
         )
 
         if eff_perf is not None:
-            PROCESSED_PERFORMANCE[b_id] = eff_perf
-        PROCESSED_POLICY[b_id] = decision
-        PROCESSED_POLICY_CONFIG[b_id] = eff_policy_cfg
-        PROCESSED_COST_CONFIG[b_id] = eff_cost_cfg
-        PROCESSED_POLICY_STATE_BEFORE[b_id] = prev_state
-        PROCESSED_POLICY_STATE_AFTER[b_id] = next_state
+            staged["PROCESSED_PERFORMANCE"][b_id] = eff_perf
+        staged["PROCESSED_POLICY"][b_id] = decision
+        staged["PROCESSED_POLICY_CONFIG"][b_id] = eff_policy_cfg
+        staged["PROCESSED_COST_CONFIG"][b_id] = eff_cost_cfg
+        staged["PROCESSED_POLICY_STATE_BEFORE"][b_id] = prev_state
+        staged["PROCESSED_POLICY_STATE_AFTER"][b_id] = next_state
 
         if b_id == start_batch_id:
             updated_target_perf = eff_perf
             updated_target_decision = decision
 
+    for name, cache in staged.items():
+        globals()[name].clear()
+        globals()[name].update(cache)
     return updated_target_perf, updated_target_decision
 
 
@@ -472,24 +565,26 @@ def resolve_performance_with_decay_threshold(
 
 # Cached fitted FeatureDriftDetector instance locked on chronological reference window
 _FITTED_DRIFT_DETECTOR: Optional[FeatureDriftDetector] = None
+_FITTED_DRIFT_DATASET_SHA: Optional[str] = None
 
 
 def get_fitted_drift_detector() -> FeatureDriftDetector:
     """Resolve or initialize the drift detector fitted on the reference baseline window."""
-    global _FITTED_DRIFT_DETECTOR
-    if _FITTED_DRIFT_DETECTOR is None:
+    global _FITTED_DRIFT_DETECTOR, _FITTED_DRIFT_DATASET_SHA
+    df, dataset_sha = _sample_snapshot()
+    get_execution_journal().current_run(dataset_sha)
+    if _FITTED_DRIFT_DETECTOR is None or _FITTED_DRIFT_DATASET_SHA != dataset_sha:
         if not SAMPLE_PATH.is_file():
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Sample dataset file not found at {SAMPLE_PATH}.",
             )
         try:
-            df = read_dataset_csv(SAMPLE_PATH)
-            validate_dataset(df, allow_missing_labels=True)
             ref_df, _ = generate_chronological_batches(df)
             detector = FeatureDriftDetector(num_bins=10, epsilon=1e-4)
             detector.fit(ref_df)
             _FITTED_DRIFT_DETECTOR = detector
+            _FITTED_DRIFT_DATASET_SHA = dataset_sha
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -513,6 +608,7 @@ def get_health() -> dict[str, str]:
 
 
 @app.get("/api/model/status")
+@_governed
 def get_model_status() -> dict[str, Any]:
     """Report the same registry-selected artifact used by batch inference."""
     model_path = get_configured_model_path()
@@ -546,6 +642,7 @@ def get_model_status() -> dict[str, Any]:
 
 
 @app.get("/api/dataset/sample/summary")
+@_governed
 def get_sample_dataset_summary() -> dict[str, Any]:
     """Load and inspect the committed FreshRetailNet-50K development sample."""
     if not SAMPLE_PATH.is_file():
@@ -604,7 +701,7 @@ async def validate_uploaded_dataset(file: UploadFile = File(...)) -> dict[str, A
         )
 
     try:
-        content = await file.read()
+        content = await file.read(MAX_CSV_BYTES + 1)
         df = read_dataset_csv(io.BytesIO(content))
     except Exception as e:
         raise HTTPException(
@@ -672,7 +769,7 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
             val_ratio=0.33,
             random_state=42,
             n_estimators=100,
-            n_jobs=-1,
+            n_jobs=TRAINING_LIMITS.max_jobs,
             validate_input=True,
         )
         return {
@@ -691,6 +788,8 @@ def train_model_from_sample(request: TrainRequest) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Chronological splitting failed: {e}",
         )
+    except TrainingCapacityError:
+        raise
     except ModelTrainingError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -717,7 +816,7 @@ def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, An
         raise HTTPException(status_code=409, detail="A champion is already registered; use candidate evaluation and promotion.")
 
     try:
-        content = file.file.read()
+        content = file.file.read(MAX_CSV_BYTES + 1)
         df = read_dataset_csv(io.BytesIO(content))
     except Exception as e:
         raise HTTPException(
@@ -733,7 +832,7 @@ def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, An
             val_ratio=0.33,
             random_state=42,
             n_estimators=100,
-            n_jobs=-1,
+            n_jobs=TRAINING_LIMITS.max_jobs,
             validate_input=True,
         )
         return {
@@ -752,6 +851,8 @@ def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, An
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Splitting failed: {e}",
         )
+    except TrainingCapacityError:
+        raise
     except ModelTrainingError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -765,6 +866,7 @@ def train_model_from_uploaded_file(file: UploadFile = File(...)) -> dict[str, An
 
 
 @app.get("/api/batches/summary")
+@_governed
 def get_batches_summary() -> dict[str, Any]:
     """Inspect reference training window and sequential evaluation batches.
 
@@ -777,8 +879,8 @@ def get_batches_summary() -> dict[str, Any]:
         )
 
     try:
-        df = read_dataset_csv(SAMPLE_PATH)
-        validate_dataset(df, allow_missing_labels=True)
+        df, dataset_sha = _sample_snapshot()
+        get_execution_journal().current_run(dataset_sha)
         ref_df, batches = generate_chronological_batches(df)
 
         ref_date_series = ref_df[DEFAULT_DATE_COLUMN]
@@ -860,6 +962,10 @@ def get_batches_summary() -> dict[str, Any]:
             "latest_candidate_evaluation": latest_arena,
             "registry": get_initialized_registry().get_snapshot(),
         }
+    except HTTPException:
+        raise
+    except GovernanceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (SchemaValidationError, DataQualityError, TemporalValidationError, BatchGenerationError) as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -873,6 +979,7 @@ def get_batches_summary() -> dict[str, Any]:
 
 
 @app.get("/api/cost/ledger")
+@_governed
 def get_cost_ledger() -> dict[str, Any]:
     """Return cumulative Iteration 6 cost-aware decision ledger and cloud proxy estimates."""
     return build_cost_ledger_summary()
@@ -1229,6 +1336,7 @@ def predict_batch(
 
 
 @app.get("/api/candidate/status")
+@_governed
 def get_candidate_status() -> dict[str, Any]:
     """Inspect isolated candidate model artifact and latest Candidate Evaluation Arena verdict."""
     candidate_path = get_configured_candidate_path()
@@ -1271,6 +1379,7 @@ def _refresh_execution_state(batch_id):
 
 
 @app.get("/api/candidate/executions")
+@_governed
 def get_candidate_executions() -> dict[str, Any]:
     journal = get_execution_journal()
     run = journal.current_run()
@@ -1318,7 +1427,8 @@ def evaluate_candidate_arena(
         val_ratio = min(15, max(1, dates // 5)) / float(dates)
         training_config = {"implementation": 1, "n_estimators": 100, "random_state": 42,
                            "val_ratio": val_ratio, "features": list(DEFAULT_FEATURE_COLUMNS),
-                           "class_weight": "balanced", "n_jobs": -1, "validate_input": True,
+                           "class_weight": "balanced", "n_jobs": TRAINING_LIMITS.max_jobs, "validate_input": True,
+                           "resource_limits": TRAINING_LIMITS.to_dict(),
                            "target": DEFAULT_TARGET_COLUMN, "date": DEFAULT_DATE_COLUMN,
                            "pandas_version": pd.__version__,
                            "sklearn_version": sklearn.__version__}
@@ -1345,7 +1455,7 @@ def evaluate_candidate_arena(
                 try:
                     result = train_candidate_model(
                         accumulated, model_output_path=output, champion_path=active.artifact_path,
-                        val_ratio=val_ratio, n_estimators=100, random_state=42, n_jobs=-1,
+                        val_ratio=val_ratio, n_estimators=100, random_state=42, n_jobs=TRAINING_LIMITS.max_jobs,
                     )
                 except Exception as exc:
                     journal.fail(key, exc)
@@ -1391,6 +1501,8 @@ def evaluate_candidate_arena(
         raise
     except GovernanceConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TrainingCapacityError:
+        raise
     except (SchemaValidationError, DataQualityError, BatchGenerationError, QualityGateError, CandidateTrainingError, DataSplitError, ModelTrainingError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -1398,6 +1510,7 @@ def evaluate_candidate_arena(
 
 
 @app.get("/api/registry/status")
+@_governed
 def get_registry_status(measure_latency: bool = False) -> dict[str, Any]:
     """Return persistent Model Registry lineage table, active champion pointer, and audit log."""
     try:
@@ -1418,6 +1531,7 @@ def get_registry_status(measure_latency: bool = False) -> dict[str, Any]:
 
 
 @app.post("/api/registry/promote")
+@_governed
 def promote_registry_candidate(
     batch_id: Optional[int] = None,
     notes: Optional[str] = None,
@@ -1467,6 +1581,7 @@ def promote_registry_candidate(
 
 
 @app.post("/api/registry/rollback")
+@_governed
 def rollback_registry_champion(
     target_version: Optional[str] = None,
     reason: str = "One-click rollback to prior known-good champion.",
@@ -1498,6 +1613,7 @@ def rollback_registry_champion(
 
 
 @app.post("/api/registry/health-check")
+@_governed
 def run_post_deployment_health_check(
     observed_f1: float,
     critical_f1_floor: float = DEFAULT_CRITICAL_F1_FLOOR,
@@ -1531,6 +1647,7 @@ def run_post_deployment_health_check(
 
 
 @app.get("/api/scenarios")
+@_governed
 def get_available_scenarios() -> dict[str, Any]:
     """List pre-packaged Iteration 9 demonstration scenarios and any cached execution summaries."""
     catalog = list_scenarios()
@@ -1551,6 +1668,7 @@ def get_available_scenarios() -> dict[str, Any]:
 
 
 @app.get("/api/scenarios/ledger")
+@_governed
 def get_scenario_economic_ledger() -> dict[str, Any]:
     """Return cumulative Naive vs. SmartRetrain economic savings ledger across executed scenarios."""
     executed_runs = list(SCENARIO_RUN_CACHE.values())
@@ -1565,6 +1683,7 @@ def get_scenario_economic_ledger() -> dict[str, Any]:
 
 
 @app.post("/api/scenarios/{scenario_id}/run")
+@_governed
 def execute_demonstration_scenario(
     scenario_id: str,
     evaluate_candidate: bool = False,
@@ -1638,6 +1757,8 @@ def execute_demonstration_scenario(
         )
     except HTTPException:
         raise
+    except TrainingCapacityError:
+        raise
     except ScenarioManagerError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1670,22 +1791,10 @@ def execute_demonstration_scenario(
 @_governed
 def reset_batch_simulation() -> dict[str, Any]:
     """Reset the in-memory batch simulation stream, Iteration 6 ledger, Iteration 7 arena, and Iteration 9 scenario caches."""
-    global _FITTED_DRIFT_DETECTOR
-    get_execution_journal().reset_run()
-    _FITTED_DRIFT_DETECTOR = None
-    PROCESSED_BATCHES.clear()
-    PROCESSED_DRIFT.clear()
-    PROCESSED_PERFORMANCE.clear()
-    PROCESSED_POLICY.clear()
-    PROCESSED_POLICY_CONFIG.clear()
-    PROCESSED_COST_CONFIG.clear()
-    PROCESSED_COST_ESTIMATE.clear()
-    PROCESSED_LABELED_COUNTS.clear()
-    PROCESSED_POLICY_STATE_BEFORE.clear()
-    PROCESSED_POLICY_STATE_AFTER.clear()
-    PROCESSED_CANDIDATE_ARENA.clear()
-    PROCESSED_GATE_OBJECTS.clear()
-    SCENARIO_RUN_CACHE.clear()
+    global _FITTED_DRIFT_DETECTOR, _RUNTIME_SCOPE
+    run_id = get_execution_journal().reset_run()
+    _RUNTIME_SCOPE = (str(get_configured_registry_path().resolve()), run_id)
+    _clear_runtime_caches()
     return {
         "success": True,
         "message": "Chronological batch simulation stream reset successfully.",

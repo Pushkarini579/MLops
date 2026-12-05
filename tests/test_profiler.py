@@ -6,6 +6,7 @@ thread cleanup, exception propagation, and serialization.
 
 from pathlib import Path
 import sys
+import mmap
 import time
 import pytest
 
@@ -61,13 +62,15 @@ def test_controlled_memory_allocation() -> None:
     bytes_to_allocate = allocation_mb * 1024 * 1024
 
     with profile_execution(sampling_interval_seconds=0.005) as prof:
-        # Allocate and populate buffer, ensuring pages are committed to RAM
-        buf = bytearray(bytes_to_allocate)
-        for i in range(0, bytes_to_allocate, 4096):
-            buf[i] = 1
-        # Hold allocation alive across several sampling cycles
-        time.sleep(0.03)
-        _ = len(buf)
+        # A Python bytearray can reuse heap pages already resident from earlier
+        # tests, correctly adding zero RSS. A fresh anonymous mapping tests RSS
+        # growth rather than Python allocator behavior, even in a warmed process.
+        with mmap.mmap(-1, bytes_to_allocate) as buf:
+            for i in range(0, bytes_to_allocate, 4096):
+                buf[i] = 1
+            # Hold committed pages across several sampling cycles.
+            time.sleep(0.03)
+            _ = len(buf)
 
     assert prof.peak_ram_mb >= prof.baseline_ram_mb
     # Additional memory should be recorded

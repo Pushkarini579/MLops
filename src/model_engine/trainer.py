@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import sklearn
 import os
+import tempfile
+from functools import wraps
+from threadpoolctl import threadpool_limits
 from pathlib import Path
 from typing import Any, Optional, Sequence
 import joblib
@@ -30,6 +33,11 @@ from src.data_engine.validator import (
     DataQualityError,
     SchemaValidationError,
     validate_dataset,
+)
+
+from src.model_engine.limits import (
+    TRAINING_LIMITS, TrainingResourceError,
+    validate_training_budget, training_slot,
 )
 
 DEFAULT_MODEL_PATH: str = "models_store/model_v1.joblib"
@@ -248,6 +256,33 @@ def load_trained_model(model_path: str | Path) -> Any:
     return model
 
 
+def _bounded_training(method):
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        try:
+            with training_slot():
+                return method(*args, **kwargs)
+        except TrainingResourceError as exc:
+            raise ModelTrainingError(str(exc)) from exc
+    return wrapped
+
+
+def _atomic_dump_model(model, path):
+    """Never expose partial baseline or candidate bytes, including failed dumps."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            joblib.dump(model, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@_bounded_training
 def _fit_evaluate_and_persist(
     df: pd.DataFrame,
     output_path_obj: Path,
@@ -259,9 +294,13 @@ def _fit_evaluate_and_persist(
     n_estimators: int = 100,
     n_jobs: Optional[int] = -1,
     validate_input: bool = True,
-    atomic_save: bool = False,
 ) -> TrainResult:
     """Internal orchestration helper for model fitting, profiling, evaluation, and serialization."""
+    # Admit bounded data/estimator work before expensive validation or fitting.
+    features = list(feature_columns) if feature_columns is not None else list(DEFAULT_FEATURE_COLUMNS)
+    if isinstance(df, pd.DataFrame):
+        n_jobs = validate_training_budget(df, features, n_estimators, n_jobs)
+
     # 1. Enforce data contract before proceeding
     if validate_input:
         validate_dataset(df, target_col=target_column)
@@ -305,10 +344,12 @@ def _fit_evaluate_and_persist(
         class_weight="balanced",
         random_state=random_state,
         n_jobs=n_jobs,
+        max_depth=TRAINING_LIMITS.max_depth,
+        max_leaf_nodes=TRAINING_LIMITS.max_leaf_nodes,
     )
 
     # 6. Profile execution runtime and RAM
-    with profile_execution() as prof:
+    with threadpool_limits(limits=n_jobs), profile_execution() as prof:
         model.fit(X_train, y_train)
 
     # 7. Evaluate on held-out validation split
@@ -325,7 +366,8 @@ def _fit_evaluate_and_persist(
         "train_rows": len(train_df), "validation_rows": len(val_df),
         "features": features, "target": target_column,
         "training_config": {"random_state": random_state, "n_estimators": n_estimators,
-                            "class_weight": "balanced", "val_ratio": val_ratio},
+                            "class_weight": "balanced", "val_ratio": val_ratio,
+                            "n_jobs": n_jobs, "limits": TRAINING_LIMITS.to_dict()},
         "sklearn_version": sklearn.__version__,
     }
     model.smartretrain_evaluation_ = evaluation_metadata
@@ -334,19 +376,7 @@ def _fit_evaluate_and_persist(
     if output_path_obj.parent:
         os.makedirs(output_path_obj.parent, exist_ok=True)
 
-    if atomic_save:
-        temp_path = output_path_obj.with_suffix(f"{output_path_obj.suffix}.tmp.{os.getpid()}")
-        try:
-            joblib.dump(model, str(temp_path))
-            temp_path.replace(output_path_obj)
-        finally:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except OSError:
-                    pass
-    else:
-        joblib.dump(model, str(output_path_obj))
+    _atomic_dump_model(model, output_path_obj)
 
     # 9. Assemble structured TrainResult
     train_class_counts = {int(k): int(v) for k, v in y_train.value_counts().items()}
@@ -427,7 +457,6 @@ def train_baseline_model(
         n_estimators=n_estimators,
         n_jobs=n_jobs,
         validate_input=validate_input,
-        atomic_save=False,
     )
 
 
@@ -515,5 +544,4 @@ def train_candidate_model(
         n_estimators=n_estimators,
         n_jobs=n_jobs,
         validate_input=validate_input,
-        atomic_save=True,
     )

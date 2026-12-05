@@ -8,6 +8,9 @@ import numpy as np
 import pandas as pd
 
 
+MAX_CSV_BYTES = 16 * 1024 * 1024
+MAX_DATA_ROWS = 100_000
+
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
